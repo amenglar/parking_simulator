@@ -1,0 +1,43 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "泊车与避障几何实训台",
+  "version": "0.2.0",
+  "identifier": "com.parkingsim.studio",
+  "build": {
+    "beforeDevCommand": "npm run dev",
+    "devUrl": "http://127.0.0.1:5173",
+    "beforeBuildCommand": "npm run build",
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "withGlobalTauri": true,
+    "windows": [
+      {
+        "label": "main",
+        "title": "泊车与避障几何实训台 · Parking & Avoidance Studio",
+        "width": 1400,
+        "height": 880,
+        "minWidth": 960,
+        "minHeight": 660,
+        "resizable": true,
+        "center": true
+      }
+    ],
+    "security": {
+      "csp": null
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": "all",
+    "category": "Education",
+    "shortDescription": "2D 通用泊车与避障几何实训桌面模拟器",
+    "longDescription": "基于阿克曼转向运动学与 360° 虚拟雷达的离线桌面泊车、内轮差与避障训练工具。",
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.ico"
+    ]
+  }
+}

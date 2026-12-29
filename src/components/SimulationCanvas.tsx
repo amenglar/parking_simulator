@@ -1,13 +1,28 @@
-import { useEffect, useMemo, useRef, useState } from "react";
-import type { GroundArrow, Obstacle, Point, Scenario, SimulationStep, VehiclePose, VehicleSpec } from "../types";
+import { useEffect, useRef, useState } from "react";
+import type {
+  ClearanceResult,
+  GroundArrow,
+  Obstacle,
+  OverlayOptions,
+  Point,
+  PredictiveArcResult,
+  RadarSectorReading,
+  Scenario,
+  SimulationStep,
+  VehiclePose,
+  VehicleSpec,
+} from "../types";
 import {
   carPolygon,
+  clamp,
   degToRad,
   distance,
+  localToWorld,
   normalizeAngle,
   obstacleToPolygon,
   pointInPolygon,
   rotatePoint,
+  targetZonePolygon,
   translateObstacle,
 } from "../lib/geometry";
 
@@ -17,7 +32,12 @@ interface SimulationCanvasProps {
   pose: VehiclePose;
   history: SimulationStep[];
   selectedObstacleId: string | null;
-  activeClearancePoints?: Array<{ carPoint?: Point; obstaclePoint?: Point; collided?: boolean }>;
+  overlays: OverlayOptions;
+  activeGear: "D" | "R";
+  activeClearancePoints: ClearanceResult[];
+  predictiveArc: PredictiveArcResult | null;
+  radarReadings: RadarSectorReading[];
+  goalCompleted: boolean;
   onObstacleSelect: (obstacleId: string | null) => void;
   onScenarioChange: (scenario: Scenario) => void;
   onPoseChange: (pose: VehiclePose) => void;
@@ -29,28 +49,31 @@ interface ViewTransform {
   offsetY: number;
 }
 
+interface CameraState {
+  zoom: number;
+  panX: number;
+  panY: number;
+}
+
 interface DragState {
-  kind: "obstacle" | "vehicle-move" | "vehicle-rotate";
-  poseTarget?: "current" | "start";
+  kind: "obstacle" | "vehicle-move" | "vehicle-rotate" | "pan";
   targetId?: string;
   offsetX: number;
   offsetY: number;
   headingOffset?: number;
+  startClientX?: number;
+  startClientY?: number;
+  startPanX?: number;
+  startPanY?: number;
 }
 
 const GRID_STEP = 1;
-const FRONT_MARKER_COLOR = "#e35a2e";
-const REAR_MARKER_COLOR = "#0f4f71";
-const WHEEL_COLOR = "#1f2730";
-const FRONT_WHEEL_COLOR = "#0d5c78";
-const A_PILLAR_COLOR = "#f4c542";
-const B_PILLAR_COLOR = "#4ea4ff";
-const C_PILLAR_COLOR = "#c879ff";
+const A_PILLAR_COLOR = "#f59e0b";
+const B_PILLAR_COLOR = "#3b82f6";
+const C_PILLAR_COLOR = "#a855f7";
 
 function drawPolygon(ctx: CanvasRenderingContext2D, points: Point[]): void {
-  if (points.length === 0) {
-    return;
-  }
+  if (points.length === 0) return;
   ctx.beginPath();
   ctx.moveTo(points[0].x, points[0].y);
   for (let i = 1; i < points.length; i += 1) {
@@ -59,37 +82,77 @@ function drawPolygon(ctx: CanvasRenderingContext2D, points: Point[]): void {
   ctx.closePath();
 }
 
-function drawArrow(ctx: CanvasRenderingContext2D, arrow: GroundArrow, view: ViewTransform): void {
-  const bodyHalf = arrow.width * 0.28;
-  const headLength = arrow.length * 0.38;
-  const shaftLength = arrow.length - headLength;
-  const localPoints: Point[] = [
-    { x: -bodyHalf, y: 0 },
-    { x: -bodyHalf, y: shaftLength },
-    { x: -arrow.width / 2, y: shaftLength },
-    { x: 0, y: arrow.length },
-    { x: arrow.width / 2, y: shaftLength },
-    { x: bodyHalf, y: shaftLength },
-    { x: bodyHalf, y: 0 },
-  ];
-  const worldPoints = localPoints.map((point) => {
-    const rotated = rotatePoint(point, arrow.rotation);
-    return worldToCanvas({ x: arrow.x + rotated.x, y: arrow.y + rotated.y }, view);
-  });
-  drawPolygon(ctx, worldPoints);
-  ctx.fillStyle = arrow.color;
-  ctx.fill();
+function drawPolyline(ctx: CanvasRenderingContext2D, points: Point[]): void {
+  if (points.length < 2) return;
+  ctx.beginPath();
+  ctx.moveTo(points[0].x, points[0].y);
+  for (let i = 1; i < points.length; i += 1) {
+    ctx.lineTo(points[i].x, points[i].y);
+  }
 }
 
-function getTransform(canvas: HTMLCanvasElement, scenario: Scenario): ViewTransform {
-  const padding = 48;
+function drawRoundedRectLocal(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+  r: number,
+): void {
+  const radius = Math.min(r, w / 2, h / 2);
+  ctx.beginPath();
+  ctx.moveTo(x + radius, y);
+  ctx.lineTo(x + w - radius, y);
+  ctx.quadraticCurveTo(x + w, y, x + w, y + radius);
+  ctx.lineTo(x + w, y + h - radius);
+  ctx.quadraticCurveTo(x + w, y + h, x + w - radius, y + h);
+  ctx.lineTo(x + radius, y + h);
+  ctx.quadraticCurveTo(x, y + h, x, y + h - radius);
+  ctx.lineTo(x, y + radius);
+  ctx.quadraticCurveTo(x, y, x + radius, y);
+  ctx.closePath();
+}
+
+function drawPillLabel(
+  ctx: CanvasRenderingContext2D,
+  text: string,
+  x: number,
+  y: number,
+  bgColor: string,
+  textColor = "#ffffff",
+  fontSize = 12,
+): void {
+  ctx.save();
+  ctx.font = `600 ${fontSize}px "JetBrains Mono", "SFMono-Regular", ui-monospace, monospace`;
+  const metrics = ctx.measureText(text);
+  const padX = 7;
+  const padY = 4;
+  const w = metrics.width + padX * 2;
+  const h = fontSize + padY * 2;
+  drawRoundedRectLocal(ctx, x - w / 2, y - h / 2, w, h, h / 2);
+  ctx.fillStyle = bgColor;
+  ctx.fill();
+  ctx.fillStyle = textColor;
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  ctx.fillText(text, x, y + 0.5);
+  ctx.restore();
+}
+
+function getTransform(canvas: HTMLCanvasElement, scenario: Scenario, camera: CameraState): ViewTransform {
+  const padding = 44 * (window.devicePixelRatio || 1);
   const width = canvas.width;
   const height = canvas.height;
-  const sceneWidth = scenario.bounds.maxX - scenario.bounds.minX;
-  const sceneHeight = scenario.bounds.maxY - scenario.bounds.minY;
-  const scale = Math.min((width - padding * 2) / sceneWidth, (height - padding * 2) / sceneHeight);
-  const offsetX = padding - scenario.bounds.minX * scale;
-  const offsetY = height - padding + scenario.bounds.minY * scale;
+  const sceneWidth = Math.max(1, scenario.bounds.maxX - scenario.bounds.minX);
+  const sceneHeight = Math.max(1, scenario.bounds.maxY - scenario.bounds.minY);
+  const baseScale = Math.min((width - padding * 2) / sceneWidth, (height - padding * 2) / sceneHeight);
+  const scale = baseScale * camera.zoom;
+
+  const sceneCenterX = (scenario.bounds.minX + scenario.bounds.maxX) / 2;
+  const sceneCenterY = (scenario.bounds.minY + scenario.bounds.maxY) / 2;
+  const offsetX = width / 2 - sceneCenterX * scale + camera.panX;
+  const offsetY = height / 2 + sceneCenterY * scale + camera.panY;
+
   return { scale, offsetX, offsetY };
 }
 
@@ -112,150 +175,352 @@ function eventPointToCanvas(
   canvas: HTMLCanvasElement,
 ): Point {
   const rect = canvas.getBoundingClientRect();
-  const scaleX = canvas.width / rect.width;
-  const scaleY = canvas.height / rect.height;
+  const scaleX = canvas.width / Math.max(1, rect.width);
+  const scaleY = canvas.height / Math.max(1, rect.height);
   return {
     x: (event.clientX - rect.left) * scaleX,
     y: (event.clientY - rect.top) * scaleY,
   };
 }
 
+function drawArrow(ctx: CanvasRenderingContext2D, arrow: GroundArrow, view: ViewTransform): void {
+  const bodyHalf = arrow.width * 0.24;
+  const headLength = arrow.length * 0.36;
+  const shaftLength = arrow.length - headLength;
+  const localPoints: Point[] = [
+    { x: -bodyHalf, y: -arrow.length / 2 },
+    { x: -bodyHalf, y: shaftLength - arrow.length / 2 },
+    { x: -arrow.width / 2, y: shaftLength - arrow.length / 2 },
+    { x: 0, y: arrow.length / 2 },
+    { x: arrow.width / 2, y: shaftLength - arrow.length / 2 },
+    { x: bodyHalf, y: shaftLength - arrow.length / 2 },
+    { x: bodyHalf, y: -arrow.length / 2 },
+  ];
+  const worldPoints = localPoints.map((point) => {
+    const rotated = rotatePoint(point, arrow.rotation);
+    return worldToCanvas({ x: arrow.x + rotated.x, y: arrow.y + rotated.y }, view);
+  });
+  drawPolygon(ctx, worldPoints);
+  ctx.fillStyle = arrow.color;
+  ctx.fill();
+}
+
+function drawParkedCar(
+  ctx: CanvasRenderingContext2D,
+  obstacle: Extract<Obstacle, { kind: "rect" }>,
+  view: ViewTransform,
+  isSelected: boolean,
+): void {
+  const center = worldToCanvas({ x: obstacle.x, y: obstacle.y }, view);
+  // Determine visual length vs width so windshield aligns with longer axis
+  const isHorizontal = obstacle.width >= obstacle.height;
+  const lenPx = (isHorizontal ? obstacle.width : obstacle.height) * view.scale;
+  const widPx = (isHorizontal ? obstacle.height : obstacle.width) * view.scale;
+  const rotRad = isHorizontal ? -obstacle.rotation : -(obstacle.rotation + Math.PI / 2);
+
+  ctx.save();
+  ctx.translate(center.x, center.y);
+  ctx.rotate(rotRad);
+
+  // Drop shadow
+  ctx.shadowColor = "rgba(15, 23, 42, 0.26)";
+  ctx.shadowBlur = 10;
+  ctx.shadowOffsetY = 3;
+
+  // Main chassis
+  const radius = Math.max(4, widPx * 0.2);
+  drawRoundedRectLocal(ctx, -lenPx / 2, -widPx / 2, lenPx, widPx, radius);
+  ctx.fillStyle = obstacle.color ?? "#5b6b7c";
+  ctx.fill();
+  ctx.shadowColor = "transparent";
+  ctx.lineWidth = isSelected ? 3.5 : 1.5;
+  ctx.strokeStyle = isSelected ? "#f59e0b" : "rgba(15, 23, 42, 0.45)";
+  ctx.stroke();
+
+  // Windshield & rear glass
+  const cabinLen = lenPx * 0.54;
+  const cabinWid = widPx * 0.78;
+  drawRoundedRectLocal(ctx, -cabinLen / 2 - lenPx * 0.04, -cabinWid / 2, cabinLen, cabinWid, radius * 0.65);
+  ctx.fillStyle = "rgba(15, 23, 42, 0.42)";
+  ctx.fill();
+
+  // Roof highlight
+  const roofLen = cabinLen * 0.52;
+  const roofWid = cabinWid * 0.84;
+  drawRoundedRectLocal(ctx, -roofLen / 2 - lenPx * 0.06, -roofWid / 2, roofLen, roofWid, radius * 0.45);
+  ctx.fillStyle = "rgba(255, 255, 255, 0.14)";
+  ctx.fill();
+
+  // Subtle side mirrors
+  const mirrorX = lenPx * 0.14;
+  const mirrorW = lenPx * 0.05;
+  const mirrorH = widPx * 0.08;
+  ctx.fillStyle = obstacle.color ?? "#5b6b7c";
+  ctx.fillRect(mirrorX, -widPx / 2 - mirrorH * 0.85, mirrorW, mirrorH);
+  ctx.fillRect(mirrorX, widPx / 2 - mirrorH * 0.15, mirrorW, mirrorH);
+
+  // Subtle headlights & taillights
+  ctx.fillStyle = "rgba(254, 240, 138, 0.72)";
+  ctx.fillRect(lenPx / 2 - 3, -widPx * 0.36, 3, widPx * 0.2);
+  ctx.fillRect(lenPx / 2 - 3, widPx * 0.16, 3, widPx * 0.2);
+  ctx.fillStyle = "rgba(239, 68, 68, 0.65)";
+  ctx.fillRect(-lenPx / 2, -widPx * 0.36, 3, widPx * 0.2);
+  ctx.fillRect(-lenPx / 2, widPx * 0.16, 3, widPx * 0.2);
+
+  ctx.restore();
+}
+
+function drawEgoVehicle(
+  ctx: CanvasRenderingContext2D,
+  spec: VehicleSpec,
+  pose: VehiclePose,
+  view: ViewTransform,
+  overlays: OverlayOptions,
+  activeGear: "D" | "R",
+  isCollided: boolean,
+  goalCompleted: boolean,
+): void {
+  const rearAxleCanvas = worldToCanvas({ x: pose.x, y: pose.y }, view);
+  const scale = view.scale;
+
+  // Draw mirror safety envelope first if enabled
+  if (overlays.includeMirrors) {
+    const mirrorPoly = carPolygon(spec, pose, true).map((p) => worldToCanvas(p, view));
+    drawPolygon(ctx, mirrorPoly);
+    ctx.setLineDash([6, 4]);
+    ctx.strokeStyle = "rgba(245, 158, 11, 0.85)";
+    ctx.lineWidth = 1.8;
+    ctx.stroke();
+    ctx.setLineDash([]);
+  }
+
+  ctx.save();
+  ctx.translate(rearAxleCanvas.x, rearAxleCanvas.y);
+  // Canvas Y is inverted relative to math Y, so positive heading rotates by -pose.heading
+  ctx.rotate(-pose.heading);
+
+  const frontPx = (spec.wheelbase + spec.frontOverhang) * scale;
+  const rearPx = spec.rearOverhang * scale;
+  const totalLenPx = frontPx + rearPx;
+  const widthPx = spec.width * scale;
+  const halfW = widthPx / 2;
+  const wheelbasePx = spec.wheelbase * scale;
+
+  // 4 wheels rendered beneath/around chassis
+  const trackHalf = halfW * 0.82;
+  const wheelLen = Math.min(0.68, spec.length * 0.145) * scale;
+  const wheelWid = Math.min(0.24, spec.width * 0.13) * scale;
+  const wheelPositions = [
+    { x: wheelbasePx, y: -trackHalf, steer: -degToRad(pose.steeringDeg), front: true },
+    { x: wheelbasePx, y: trackHalf, steer: -degToRad(pose.steeringDeg), front: true },
+    { x: 0, y: -trackHalf, steer: 0, front: false },
+    { x: 0, y: trackHalf, steer: 0, front: false },
+  ];
+
+  for (const w of wheelPositions) {
+    ctx.save();
+    ctx.translate(w.x, w.y);
+    ctx.rotate(w.steer);
+    drawRoundedRectLocal(ctx, -wheelLen / 2, -wheelWid / 2, wheelLen, wheelWid, Math.max(2, wheelWid * 0.3));
+    ctx.fillStyle = w.front ? "#0ea5e9" : "#1e293b";
+    ctx.fill();
+    ctx.strokeStyle = "#f8fafc";
+    ctx.lineWidth = 1.2;
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  // Chassis shadow
+  ctx.shadowColor = "rgba(15, 23, 42, 0.32)";
+  ctx.shadowBlur = 14;
+  ctx.shadowOffsetY = 4;
+
+  // Chassis fill
+  const bodyColor = isCollided ? "#dc2626" : goalCompleted ? "#0d9468" : "#0f4c81";
+  const bodyStroke = isCollided ? "#fca5a5" : goalCompleted ? "#6ee7b7" : "#bae6fd";
+  const cornerR = Math.max(6, widthPx * 0.22);
+
+  drawRoundedRectLocal(ctx, -rearPx, -halfW, totalLenPx, widthPx, cornerR);
+  ctx.fillStyle = bodyColor;
+  ctx.fill();
+  ctx.shadowColor = "transparent";
+  ctx.lineWidth = 2.4;
+  ctx.strokeStyle = bodyStroke;
+  ctx.stroke();
+
+  // Hood contour & front directional chevron
+  ctx.beginPath();
+  ctx.moveTo(frontPx - totalLenPx * 0.05, 0);
+  ctx.lineTo(frontPx - totalLenPx * 0.17, -halfW * 0.45);
+  ctx.lineTo(frontPx - totalLenPx * 0.17, halfW * 0.45);
+  ctx.closePath();
+  ctx.fillStyle = "rgba(255, 255, 255, 0.28)";
+  ctx.fill();
+
+  // Cabin glass
+  const cabinStart = -rearPx + totalLenPx * 0.16;
+  const cabinLen = totalLenPx * 0.56;
+  const cabinW = widthPx * 0.78;
+  drawRoundedRectLocal(ctx, cabinStart, -cabinW / 2, cabinLen, cabinW, cornerR * 0.55);
+  ctx.fillStyle = "rgba(15, 23, 42, 0.55)";
+  ctx.fill();
+
+  // Roof panel
+  const roofStart = cabinStart + cabinLen * 0.2;
+  const roofLen = cabinLen * 0.52;
+  const roofW = cabinW * 0.82;
+  drawRoundedRectLocal(ctx, roofStart, -roofW / 2, roofLen, roofW, cornerR * 0.4);
+  ctx.fillStyle = "rgba(255, 255, 255, 0.18)";
+  ctx.fill();
+
+  // Side mirrors
+  const mirrorExtend = ((spec.mirrorExtension ?? 0.24) / 2) * scale;
+  const mirrorX = wheelbasePx * 0.72;
+  ctx.fillStyle = bodyColor;
+  ctx.strokeStyle = bodyStroke;
+  ctx.lineWidth = 1.2;
+  drawRoundedRectLocal(ctx, mirrorX - 4, -halfW - mirrorExtend, 8, mirrorExtend + 2, 2);
+  ctx.fill();
+  ctx.stroke();
+  drawRoundedRectLocal(ctx, mirrorX - 4, halfW - 2, 8, mirrorExtend + 2, 2);
+  ctx.fill();
+  ctx.stroke();
+
+  // Headlights (subtle glow when in D gear)
+  ctx.fillStyle = activeGear === "D" ? "#fef08a" : "rgba(254, 240, 138, 0.65)";
+  ctx.fillRect(frontPx - 4, -halfW * 0.72, 4, halfW * 0.36);
+  ctx.fillRect(frontPx - 4, halfW * 0.36, 4, halfW * 0.36);
+
+  // Reverse / brake lights (bright white+red when in R gear)
+  ctx.fillStyle = activeGear === "R" ? "#ffffff" : "#ef4444";
+  ctx.fillRect(-rearPx, -halfW * 0.74, 4, halfW * 0.38);
+  ctx.fillRect(-rearPx, halfW * 0.36, 4, halfW * 0.38);
+
+  // Rear axle reference dot
+  ctx.beginPath();
+  ctx.arc(0, 0, 3.5, 0, Math.PI * 2);
+  ctx.fillStyle = "#f59e0b";
+  ctx.fill();
+
+  ctx.restore();
+
+  // Optional A/B/C pillar visual reference cues
+  if (overlays.showPillars) {
+    const halfWWorld = spec.width / 2;
+    const inset = Math.min(0.16, spec.width * 0.1);
+    const xPositions = [
+      { label: "A", x: spec.wheelbase * 0.72, color: A_PILLAR_COLOR },
+      { label: "B", x: spec.wheelbase * 0.36, color: B_PILLAR_COLOR },
+      { label: "C", x: -spec.rearOverhang + spec.length * 0.18, color: C_PILLAR_COLOR },
+    ];
+    for (const p of xPositions) {
+      for (const sideY of [-halfWWorld + inset, halfWWorld - inset]) {
+        const pt = worldToCanvas(localToWorld({ x: p.x, y: sideY }, pose), view);
+        ctx.beginPath();
+        ctx.arc(pt.x, pt.y, 4.5, 0, Math.PI * 2);
+        ctx.fillStyle = p.color;
+        ctx.fill();
+        ctx.lineWidth = 1.5;
+        ctx.strokeStyle = "#0f172a";
+        ctx.stroke();
+      }
+      // Label once on driver-left side to prevent clutter
+      const labelPt = worldToCanvas(localToWorld({ x: p.x, y: halfWWorld + 0.22 }, pose), view);
+      ctx.font = `700 ${Math.max(10, Math.min(12, view.scale * 0.22))}px "JetBrains Mono", sans-serif`;
+      ctx.fillStyle = p.color;
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.fillText(p.label, labelPt.x, labelPt.y);
+    }
+  }
+}
+
+function drawRadarOverlay(
+  ctx: CanvasRenderingContext2D,
+  spec: VehicleSpec,
+  pose: VehiclePose,
+  radarReadings: RadarSectorReading[],
+  view: ViewTransform,
+): void {
+  const centerWorld = localToWorld({ x: (spec.wheelbase + spec.frontOverhang - spec.rearOverhang) / 2, y: 0 }, pose);
+  const centerCanvas = worldToCanvas(centerWorld, view);
+  const baseRadius = Math.hypot(spec.length / 2, spec.width / 2) * view.scale + 8;
+
+  const angleMap: Record<RadarSectorReading["id"], [number, number]> = {
+    front: [-0.32, 0.32],
+    "front-left": [-0.95, -0.35],
+    left: [-2.18, -0.98],
+    "rear-left": [-2.78, -2.22],
+    rear: [2.82, 3.46],
+    "rear-right": [2.22, 2.78],
+    right: [0.98, 2.18],
+    "front-right": [0.35, 0.95],
+  };
+
+  const colorMap: Record<RadarSectorReading["level"], string> = {
+    safe: "rgba(16, 185, 129, 0.22)",
+    caution: "rgba(234, 179, 8, 0.72)",
+    warning: "rgba(249, 115, 22, 0.85)",
+    danger: "rgba(220, 38, 38, 0.95)",
+  };
+
+  ctx.save();
+  ctx.translate(centerCanvas.x, centerCanvas.y);
+  ctx.rotate(-pose.heading);
+
+  for (const reading of radarReadings) {
+    if (!Number.isFinite(reading.distance) || reading.distance > 1.8) continue;
+    const [a1, a2] = angleMap[reading.id];
+    const rings = reading.level === "danger" ? 3 : reading.level === "warning" ? 2 : 1;
+    for (let ring = 0; ring < rings; ring += 1) {
+      ctx.beginPath();
+      ctx.arc(0, 0, baseRadius + ring * 6, a1, a2);
+      ctx.strokeStyle = colorMap[reading.level];
+      ctx.lineWidth = ring === 0 ? 4 : 2.5;
+      ctx.lineCap = "round";
+      ctx.stroke();
+    }
+  }
+  ctx.restore();
+}
+
 function pickObstacle(worldPoint: Point, obstacles: Obstacle[]): string | null {
   let bestId: string | null = null;
   let bestDistance = Number.POSITIVE_INFINITY;
   for (const obstacle of obstacles) {
-    const center = { x: obstacle.x, y: obstacle.y };
-    const centerDistance = distance(worldPoint, center);
-    const radius = obstacle.kind === "circle" ? obstacle.radius : Math.max(obstacle.width, obstacle.height) / 1.8;
-    if (centerDistance <= radius && centerDistance < bestDistance) {
-      bestId = obstacle.id;
-      bestDistance = centerDistance;
+    if (obstacle.role === "wheel-stop") continue;
+    if (obstacle.kind === "rect") {
+      const poly = obstacleToPolygon(obstacle);
+      if (pointInPolygon(worldPoint, poly)) {
+        const d = distance(worldPoint, { x: obstacle.x, y: obstacle.y });
+        if (d < bestDistance) {
+          bestDistance = d;
+          bestId = obstacle.id;
+        }
+      }
+    } else {
+      const d = distance(worldPoint, { x: obstacle.x, y: obstacle.y });
+      if (d <= Math.max(obstacle.radius + 0.2, 0.4) && d < bestDistance) {
+        bestDistance = d;
+        bestId = obstacle.id;
+      }
     }
   }
   return bestId;
 }
 
-function frontMarkerPoints(spec: VehicleSpec, pose: VehiclePose): Point[] {
-  const halfWidth = spec.width / 2;
-  const frontX = spec.wheelbase + spec.frontOverhang;
-  const markerDepth = Math.min(0.8, spec.length * 0.18);
-  const markerInset = Math.min(0.18, spec.width * 0.12);
-  const localPoints: Point[] = [
-    { x: frontX, y: 0 },
-    { x: frontX - markerDepth, y: halfWidth - markerInset },
-    { x: frontX - markerDepth, y: -halfWidth + markerInset },
-  ];
-
-  return localPoints.map((point) => {
-    const rotated = rotatePoint(point, pose.heading);
-    return { x: pose.x + rotated.x, y: pose.y + rotated.y };
-  });
-}
-
-function rearMarkerPoints(spec: VehicleSpec, pose: VehiclePose): Point[] {
-  const halfWidth = spec.width / 2;
-  const rearX = -spec.rearOverhang;
-  const stripDepth = Math.min(0.32, spec.length * 0.08);
-  const stripInset = Math.min(0.16, spec.width * 0.12);
-  const localPoints: Point[] = [
-    { x: rearX, y: -halfWidth + stripInset },
-    { x: rearX, y: halfWidth - stripInset },
-    { x: rearX + stripDepth, y: halfWidth - stripInset },
-    { x: rearX + stripDepth, y: -halfWidth + stripInset },
-  ];
-
-  return localPoints.map((point) => {
-    const rotated = rotatePoint(point, pose.heading);
-    return { x: pose.x + rotated.x, y: pose.y + rotated.y };
-  });
-}
-
-function wheelPolygon(center: Point, heading: number, wheelLength: number, wheelWidth: number): Point[] {
-  const halfLength = wheelLength / 2;
-  const halfWidth = wheelWidth / 2;
-  const localPoints: Point[] = [
-    { x: -halfLength, y: -halfWidth },
-    { x: halfLength, y: -halfWidth },
-    { x: halfLength, y: halfWidth },
-    { x: -halfLength, y: halfWidth },
-  ];
-  return localPoints.map((point) => {
-    const rotated = rotatePoint(point, heading);
-    return { x: center.x + rotated.x, y: center.y + rotated.y };
-  });
-}
-
-function wheelPolygons(spec: VehicleSpec, pose: VehiclePose): Array<{ kind: "front" | "rear"; polygon: Point[] }> {
-  const wheelBaseX = spec.wheelbase;
-  const track = spec.width * 0.72;
-  const halfTrack = track / 2;
-  const wheelLength = Math.min(0.72, spec.length * 0.14);
-  const wheelWidth = Math.min(0.28, spec.width * 0.16);
-  const frontAngle = pose.heading + rotatePoint({ x: 1, y: 0 }, degToRad(pose.steeringDeg)).y * 0 + degToRad(pose.steeringDeg);
-  const rearAngle = pose.heading;
-  const centers = [
-    { kind: "front" as const, local: { x: wheelBaseX, y: -halfTrack } },
-    { kind: "front" as const, local: { x: wheelBaseX, y: halfTrack } },
-    { kind: "rear" as const, local: { x: 0, y: -halfTrack } },
-    { kind: "rear" as const, local: { x: 0, y: halfTrack } },
-  ];
-
-  return centers.map(({ kind, local }) => {
-    const worldCenter = rotatePoint(local, pose.heading);
-    const center = { x: pose.x + worldCenter.x, y: pose.y + worldCenter.y };
-    return {
-      kind,
-      polygon: wheelPolygon(center, kind === "front" ? frontAngle : rearAngle, wheelLength, wheelWidth),
-    };
-  });
-}
-
-function bodyPillarPoints(
-  spec: VehicleSpec,
-  pose: VehiclePose,
-): Array<{ label: "A" | "B" | "C"; side: "left" | "right"; point: Point }> {
-  const halfWidth = spec.width / 2;
-  const inset = Math.min(0.18, spec.width * 0.12);
-  const sidePoints = [
-    { side: "left" as const, y: -halfWidth + inset },
-    { side: "right" as const, y: halfWidth - inset },
-  ];
-  const xPositions = [
-    { label: "A" as const, x: spec.wheelbase * 0.72 },
-    { label: "B" as const, x: spec.wheelbase * 0.36 },
-    { label: "C" as const, x: -spec.rearOverhang + spec.length * 0.18 },
-  ];
-
-  return xPositions.flatMap(({ label, x }) =>
-    sidePoints.map(({ side, y }) => {
-      const rotated = rotatePoint({ x, y }, pose.heading);
-      return {
-        label,
-        side,
-        point: { x: pose.x + rotated.x, y: pose.y + rotated.y },
-      };
-    }),
-  );
-}
-
 function vehicleFrontCenter(spec: VehicleSpec, pose: VehiclePose): Point {
-  const localPoint = { x: spec.wheelbase + spec.frontOverhang, y: 0 };
-  const rotated = rotatePoint(localPoint, pose.heading);
-  return { x: pose.x + rotated.x, y: pose.y + rotated.y };
+  return localToWorld({ x: spec.wheelbase + spec.frontOverhang, y: 0 }, pose);
 }
 
 function vehicleRotationHandlePoint(spec: VehicleSpec, pose: VehiclePose): Point {
-  const localPoint = { x: spec.wheelbase + spec.frontOverhang + Math.max(0.8, spec.length * 0.18), y: 0 };
-  const rotated = rotatePoint(localPoint, pose.heading);
-  return { x: pose.x + rotated.x, y: pose.y + rotated.y };
+  return localToWorld({ x: spec.wheelbase + spec.frontOverhang + Math.max(0.85, spec.length * 0.18), y: 0 }, pose);
 }
 
 function pointHitsVehicle(worldPoint: Point, spec: VehicleSpec, pose: VehiclePose): boolean {
   const polygon = carPolygon(spec, pose);
-  if (pointInPolygon(worldPoint, polygon)) {
-    return true;
-  }
-  return polygon.some((corner) => distance(worldPoint, corner) <= 0.45);
+  if (pointInPolygon(worldPoint, polygon)) return true;
+  return polygon.some((corner) => distance(worldPoint, corner) <= 0.35);
 }
 
 export function SimulationCanvas({
@@ -264,101 +529,156 @@ export function SimulationCanvas({
   pose,
   history,
   selectedObstacleId,
+  overlays,
+  activeGear,
   activeClearancePoints,
+  predictiveArc,
+  radarReadings,
+  goalCompleted,
   onObstacleSelect,
   onScenarioChange,
   onPoseChange,
 }: SimulationCanvasProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const [dragState, setDragState] = useState<DragState | null>(null);
+  const [camera, setCamera] = useState<CameraState>({ zoom: 1, panX: 0, panY: 0 });
+  const [cursorStyle, setCursorStyle] = useState<string>("default");
+  const [viewportTick, setViewportTick] = useState(0);
 
-  const transform = useMemo(() => {
+  // Reset camera when switching scenario template
+  useEffect(() => {
+    setCamera({ zoom: 1, panX: 0, panY: 0 });
+  }, [scenario.templateId]);
+
+  // Observe container resize so canvas stays sharp on window resize (especially Tauri desktop resize)
+  useEffect(() => {
     const canvas = canvasRef.current;
-    if (!canvas) {
-      return null;
-    }
-    return getTransform(canvas, scenario);
-  }, [scenario]);
+    if (!canvas || typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(() => {
+      setViewportTick((t) => t + 1);
+    });
+    observer.observe(canvas);
+    return () => observer.disconnect();
+  }, []);
 
   useEffect(() => {
     const canvas = canvasRef.current;
-    if (!canvas) {
-      return;
-    }
+    if (!canvas) return;
     const dpr = window.devicePixelRatio || 1;
-    const width = canvas.clientWidth * dpr;
-    const height = canvas.clientHeight * dpr;
+    const width = Math.max(1, Math.round(canvas.clientWidth * dpr));
+    const height = Math.max(1, Math.round(canvas.clientHeight * dpr));
     if (canvas.width !== width || canvas.height !== height) {
       canvas.width = width;
       canvas.height = height;
     }
 
     const ctx = canvas.getContext("2d");
-    if (!ctx) {
-      return;
-    }
+    if (!ctx) return;
 
-    const view = getTransform(canvas, scenario);
+    const view = getTransform(canvas, scenario, camera);
     ctx.save();
     ctx.clearRect(0, 0, canvas.width, canvas.height);
-    ctx.fillStyle = "#f2efe6";
+
+    // 1. Base architectural asphalt/concrete surface
+    ctx.fillStyle = "#262f3b";
     ctx.fillRect(0, 0, canvas.width, canvas.height);
 
-    if (scenario.templateId === "garage-bay") {
+    // Draw subtle scenario ground plate
+    const bTopLeft = worldToCanvas({ x: scenario.bounds.minX, y: scenario.bounds.maxY }, view);
+    const bBotRight = worldToCanvas({ x: scenario.bounds.maxX, y: scenario.bounds.minY }, view);
+    ctx.fillStyle = "#303a47";
+    ctx.fillRect(bTopLeft.x, bTopLeft.y, bBotRight.x - bTopLeft.x, bBotRight.y - bTopLeft.y);
+
+    // Scenario-specific lane surface shading
+    if (scenario.templateId === "garage-reverse") {
       const laneTop = scenario.layout.laneWidth / 2;
       const laneBottom = -scenario.layout.laneWidth / 2;
-      const laneLeft = worldToCanvas({ x: scenario.bounds.minX + 0.25, y: laneBottom }, view);
-      const laneRight = worldToCanvas({ x: scenario.bounds.maxX - 0.25, y: laneTop }, view);
-      ctx.fillStyle = "rgba(96, 101, 108, 0.22)";
-      ctx.fillRect(laneLeft.x, laneRight.y, laneRight.x - laneLeft.x, laneLeft.y - laneRight.y);
-
-      const upperBayLeft = worldToCanvas({ x: scenario.bounds.minX + 0.2, y: laneTop + 0.28 }, view);
-      const upperBayRight = worldToCanvas({ x: scenario.bounds.maxX - 0.2, y: scenario.bounds.maxY - 0.25 }, view);
-      ctx.fillStyle = "rgba(213, 74, 93, 0.16)";
-      ctx.fillRect(upperBayLeft.x, upperBayRight.y, upperBayRight.x - upperBayLeft.x, upperBayLeft.y - upperBayRight.y);
-
-      const lowerBayLeft = worldToCanvas({ x: scenario.bounds.minX + 0.2, y: scenario.bounds.minY + 0.25 }, view);
-      const lowerBayRight = worldToCanvas({ x: scenario.bounds.maxX - 0.2, y: laneBottom - 0.28 }, view);
-      ctx.fillStyle = "rgba(43, 166, 214, 0.18)";
-      ctx.fillRect(lowerBayLeft.x, lowerBayRight.y, lowerBayRight.x - lowerBayLeft.x, lowerBayLeft.y - lowerBayRight.y);
+      const laneTL = worldToCanvas({ x: scenario.bounds.minX, y: laneTop }, view);
+      const laneBR = worldToCanvas({ x: scenario.bounds.maxX, y: laneBottom }, view);
+      ctx.fillStyle = "#232b35";
+      ctx.fillRect(laneTL.x, laneTL.y, laneBR.x - laneTL.x, laneBR.y - laneTL.y);
     }
 
-    for (let x = Math.floor(scenario.bounds.minX); x <= Math.ceil(scenario.bounds.maxX); x += GRID_STEP) {
-      const from = worldToCanvas({ x, y: scenario.bounds.minY }, view);
-      const to = worldToCanvas({ x, y: scenario.bounds.maxY }, view);
-      ctx.strokeStyle = x === 0 ? "rgba(35, 52, 65, 0.24)" : "rgba(35, 52, 65, 0.08)";
-      ctx.lineWidth = x === 0 ? 2 : 1;
+    // 2. Subtle 1m engineering grid
+    const minGX = Math.floor(scenario.bounds.minX) - 2;
+    const maxGX = Math.ceil(scenario.bounds.maxX) + 2;
+    const minGY = Math.floor(scenario.bounds.minY) - 2;
+    const maxGY = Math.ceil(scenario.bounds.maxY) + 2;
+    for (let x = minGX; x <= maxGX; x += GRID_STEP) {
+      const from = worldToCanvas({ x, y: minGY }, view);
+      const to = worldToCanvas({ x, y: maxGY }, view);
+      ctx.strokeStyle = x % 5 === 0 ? "rgba(148, 163, 184, 0.16)" : "rgba(148, 163, 184, 0.065)";
+      ctx.lineWidth = x === 0 ? 1.5 : 1;
       ctx.beginPath();
       ctx.moveTo(from.x, from.y);
       ctx.lineTo(to.x, to.y);
       ctx.stroke();
     }
-    for (let y = Math.floor(scenario.bounds.minY); y <= Math.ceil(scenario.bounds.maxY); y += GRID_STEP) {
-      const from = worldToCanvas({ x: scenario.bounds.minX, y }, view);
-      const to = worldToCanvas({ x: scenario.bounds.maxX, y }, view);
-      ctx.strokeStyle = y === 0 ? "rgba(35, 52, 65, 0.24)" : "rgba(35, 52, 65, 0.08)";
-      ctx.lineWidth = y === 0 ? 2 : 1;
+    for (let y = minGY; y <= maxGY; y += GRID_STEP) {
+      const from = worldToCanvas({ x: minGX, y }, view);
+      const to = worldToCanvas({ x: maxGX, y }, view);
+      ctx.strokeStyle = y % 5 === 0 ? "rgba(148, 163, 184, 0.16)" : "rgba(148, 163, 184, 0.065)";
+      ctx.lineWidth = y === 0 ? 1.5 : 1;
       ctx.beginPath();
       ctx.moveTo(from.x, from.y);
       ctx.lineTo(to.x, to.y);
       ctx.stroke();
     }
 
+    // 3. Target Zone highlight
+    if (scenario.targetZone && overlays.showTargetGuide) {
+      const tz = scenario.targetZone;
+      const poly = targetZonePolygon(tz).map((p) => worldToCanvas(p, view));
+      drawPolygon(ctx, poly);
+      ctx.fillStyle = goalCompleted ? "rgba(16, 185, 129, 0.28)" : "rgba(16, 185, 129, 0.13)";
+      ctx.fill();
+      ctx.setLineDash([8, 6]);
+      ctx.lineWidth = goalCompleted ? 3 : 2;
+      ctx.strokeStyle = goalCompleted ? "#34d399" : "rgba(52, 211, 153, 0.78)";
+      ctx.stroke();
+      ctx.setLineDash([]);
+
+      // Target centerline alignment guide
+      const axisStart = worldToCanvas(localToWorld({ x: -tz.width * 0.42, y: 0 }, tz), view);
+      const axisEnd = worldToCanvas(localToWorld({ x: tz.width * 0.42, y: 0 }, tz), view);
+      ctx.beginPath();
+      ctx.moveTo(axisStart.x, axisStart.y);
+      ctx.lineTo(axisEnd.x, axisEnd.y);
+      ctx.strokeStyle = "rgba(52, 211, 153, 0.48)";
+      ctx.lineWidth = 1.5;
+      ctx.setLineDash([4, 4]);
+      ctx.stroke();
+      ctx.setLineDash([]);
+
+      // Target label badge
+      const labelPos = worldToCanvas({ x: tz.x, y: tz.y }, view);
+      drawPillLabel(
+        ctx,
+        goalCompleted ? `✓ ${tz.label}` : tz.label,
+        labelPos.x,
+        labelPos.y,
+        goalCompleted ? "rgba(5, 150, 105, 0.92)" : "rgba(15, 23, 42, 0.75)",
+        goalCompleted ? "#ffffff" : "#6ee7b7",
+        11 * dpr,
+      );
+    }
+
+    // 4. Parking & lane markings
     for (const line of scenario.parkingLines) {
       const start = worldToCanvas({ x: line.x1, y: line.y1 }, view);
       const end = worldToCanvas({ x: line.x2, y: line.y2 }, view);
       if (line.style === "slot" || !line.style) {
-        ctx.setLineDash([10, 8]);
-        ctx.strokeStyle = "rgba(255, 255, 255, 0.94)";
-        ctx.lineWidth = 2.5;
+        ctx.setLineDash([]);
+        ctx.strokeStyle = "rgba(248, 250, 252, 0.86)";
+        ctx.lineWidth = 2.2 * dpr;
       } else if (line.style === "lane-edge") {
-        ctx.setLineDash([16, 14]);
-        ctx.strokeStyle = "rgba(255,255,255,0.78)";
-        ctx.lineWidth = 3;
+        ctx.setLineDash([12 * dpr, 10 * dpr]);
+        ctx.strokeStyle = "rgba(250, 204, 21, 0.58)";
+        ctx.lineWidth = 2 * dpr;
       } else {
         ctx.setLineDash([]);
-        ctx.strokeStyle = "rgba(31, 97, 180, 0.52)";
-        ctx.lineWidth = 3;
+        ctx.strokeStyle = "rgba(148, 163, 184, 0.45)";
+        ctx.lineWidth = 2 * dpr;
       }
       ctx.beginPath();
       ctx.moveTo(start.x, start.y);
@@ -371,259 +691,350 @@ export function SimulationCanvas({
       drawArrow(ctx, arrow, view);
     }
 
-    for (const step of history) {
-      if (step.action !== "forward" && step.action !== "reverse") {
-        continue;
+    // 5. History swept envelope & rear axle path
+    if (overlays.showSweptEnvelope && history.length > 0) {
+      for (const step of history) {
+        if (step.action !== "forward" && step.action !== "reverse") continue;
+        // Sample every 2nd sub-sample for smooth, crisp visual density
+        for (let idx = 0; idx < step.samples.length; idx += 2) {
+          const sample = step.samples[idx];
+          const polygon = carPolygon(spec, sample).map((p) => worldToCanvas(p, view));
+          drawPolygon(ctx, polygon);
+          ctx.fillStyle = step.collided ? "rgba(239, 68, 68, 0.08)" : "rgba(245, 158, 11, 0.065)";
+          ctx.fill();
+        }
       }
-      for (const sample of step.samples) {
-        const polygon = carPolygon(spec, sample).map((point) => worldToCanvas(point, view));
-        drawPolygon(ctx, polygon);
-        ctx.fillStyle = "rgba(220, 145, 52, 0.08)";
-        ctx.fill();
+      const centerTrack = history
+        .flatMap((step) => step.samples)
+        .map((sample) => worldToCanvas({ x: sample.x, y: sample.y }, view));
+      if (centerTrack.length > 1) {
+        drawPolyline(ctx, centerTrack);
+        ctx.strokeStyle = "#f59e0b";
+        ctx.lineWidth = 2.4 * dpr;
+        ctx.stroke();
       }
     }
 
-    const centerTrack = history
-      .flatMap((step) => step.samples)
-      .map((sample) => worldToCanvas({ x: sample.x, y: sample.y }, view));
-    if (centerTrack.length > 1) {
-      ctx.beginPath();
-      ctx.moveTo(centerTrack[0].x, centerTrack[0].y);
-      for (let index = 1; index < centerTrack.length; index += 1) {
-        ctx.lineTo(centerTrack[index].x, centerTrack[index].y);
-      }
-      ctx.strokeStyle = "#dc9134";
-      ctx.lineWidth = 3;
+    // 6. Predictive steering guide arcs (like 360 surround camera dynamic lines)
+    if (overlays.showPrediction && predictiveArc) {
+      const arcColor = predictiveArc.willCollide ? "rgba(239, 68, 68, 0.85)" : "rgba(56, 189, 248, 0.85)";
+      const rearArcColor = predictiveArc.willCollide ? "rgba(249, 115, 22, 0.65)" : "rgba(52, 211, 153, 0.72)";
+
+      ctx.save();
+      ctx.lineWidth = 2.2 * dpr;
+      ctx.setLineDash([8 * dpr, 5 * dpr]);
+      // Front corner arcs
+      ctx.strokeStyle = arcColor;
+      drawPolyline(
+        ctx,
+        predictiveArc.frontLeftPath.map((p) => worldToCanvas(p, view)),
+      );
       ctx.stroke();
+      drawPolyline(
+        ctx,
+        predictiveArc.frontRightPath.map((p) => worldToCanvas(p, view)),
+      );
+      ctx.stroke();
+
+      // Rear corner arcs (inner wheel path!)
+      ctx.strokeStyle = rearArcColor;
+      ctx.lineWidth = 1.8 * dpr;
+      ctx.setLineDash([4 * dpr, 4 * dpr]);
+      drawPolyline(
+        ctx,
+        predictiveArc.rearLeftPath.map((p) => worldToCanvas(p, view)),
+      );
+      ctx.stroke();
+      drawPolyline(
+        ctx,
+        predictiveArc.rearRightPath.map((p) => worldToCanvas(p, view)),
+      );
+      ctx.stroke();
+      ctx.setLineDash([]);
+
+      // Ghost pose at end of preview
+      const endPose = predictiveArc.poses[predictiveArc.poses.length - 1];
+      if (endPose) {
+        const endPoly = carPolygon(spec, endPose, overlays.includeMirrors).map((p) => worldToCanvas(p, view));
+        drawPolygon(ctx, endPoly);
+        ctx.strokeStyle = predictiveArc.willCollide ? "rgba(239, 68, 68, 0.45)" : "rgba(56, 189, 248, 0.35)";
+        ctx.lineWidth = 1.4 * dpr;
+        ctx.stroke();
+      }
+
+      // Collision prediction marker
+      if (predictiveArc.willCollide && predictiveArc.collisionPoint) {
+        const cp = worldToCanvas(predictiveArc.collisionPoint, view);
+        const s = 7 * dpr;
+        ctx.strokeStyle = "#ef4444";
+        ctx.lineWidth = 3 * dpr;
+        ctx.beginPath();
+        ctx.moveTo(cp.x - s, cp.y - s);
+        ctx.lineTo(cp.x + s, cp.y + s);
+        ctx.moveTo(cp.x + s, cp.y - s);
+        ctx.lineTo(cp.x - s, cp.y + s);
+        ctx.stroke();
+
+        const distText =
+          predictiveArc.collisionDistance !== null
+            ? `预警 ${predictiveArc.collisionDistance.toFixed(1)}m 碰撞`
+            : "路径碰撞预警";
+        drawPillLabel(ctx, distText, cp.x, cp.y - 18 * dpr, "rgba(220, 38, 38, 0.94)", "#ffffff", 11 * dpr);
+      }
+      ctx.restore();
     }
 
+    // 7. Instantaneous Center of Rotation (ICR) educational overlay
+    if (overlays.showIcr && predictiveArc?.icr && predictiveArc.turningRadius) {
+      const icrPt = worldToCanvas(predictiveArc.icr, view);
+      const rearPt = worldToCanvas({ x: pose.x, y: pose.y }, view);
+      const corners = carPolygon(spec, pose);
+      // Connect ICR to rear axle center and front outer corner
+      ctx.save();
+      ctx.setLineDash([5 * dpr, 5 * dpr]);
+      ctx.strokeStyle = "rgba(168, 85, 247, 0.72)";
+      ctx.lineWidth = 1.6 * dpr;
+      ctx.beginPath();
+      ctx.moveTo(icrPt.x, icrPt.y);
+      ctx.lineTo(rearPt.x, rearPt.y);
+      ctx.stroke();
+
+      const outerCorner =
+        distance(predictiveArc.icr, corners[0]) > distance(predictiveArc.icr, corners[1]) ? corners[0] : corners[1];
+      const outerPt = worldToCanvas(outerCorner, view);
+      ctx.beginPath();
+      ctx.moveTo(icrPt.x, icrPt.y);
+      ctx.lineTo(outerPt.x, outerPt.y);
+      ctx.strokeStyle = "rgba(236, 72, 153, 0.65)";
+      ctx.stroke();
+      ctx.setLineDash([]);
+
+      ctx.beginPath();
+      ctx.arc(icrPt.x, icrPt.y, 5 * dpr, 0, Math.PI * 2);
+      ctx.fillStyle = "#a855f7";
+      ctx.fill();
+      drawPillLabel(
+        ctx,
+        `ICR R=${predictiveArc.turningRadius.toFixed(2)}m`,
+        icrPt.x,
+        icrPt.y - 14 * dpr,
+        "rgba(88, 28, 135, 0.9)",
+        "#f3e8ff",
+        10.5 * dpr,
+      );
+      ctx.restore();
+    }
+
+    // 8. Obstacles (pillars, walls, curbs, parked cars, cones, wheel stops)
     for (const obstacle of scenario.obstacles) {
       const isSelected = obstacle.id === selectedObstacleId;
       if (obstacle.kind === "rect") {
+        if (obstacle.role === "parked-car") {
+          drawParkedCar(ctx, obstacle, view, isSelected);
+          continue;
+        }
         const polygon = obstacleToPolygon(obstacle).map((point) => worldToCanvas(point, view));
         drawPolygon(ctx, polygon);
-        ctx.fillStyle =
-          obstacle.role === "wheel-stop"
-            ? "#232a31"
-            : obstacle.role === "pillar"
-              ? obstacle.collidable
-                ? "#d8ddd9"
-                : "rgba(216, 221, 217, 0.78)"
-              : "#6f7f88";
-        ctx.fill();
-        ctx.lineWidth = isSelected ? 4 : 2;
-        ctx.strokeStyle =
-          isSelected
-            ? "#ff7a00"
-            : obstacle.role === "pillar"
-              ? "rgba(29, 37, 42, 0.28)"
-              : obstacle.role === "wheel-stop"
-                ? "rgba(20, 24, 28, 0.5)"
-                : "rgba(10, 18, 23, 0.25)";
-        ctx.stroke();
+
+        if (obstacle.role === "wheel-stop") {
+          ctx.fillStyle = "#1f2937";
+          ctx.fill();
+          const center = worldToCanvas({ x: obstacle.x, y: obstacle.y }, view);
+          const sw = (obstacle.width * view.scale) / 5;
+          const sh = obstacle.height * view.scale;
+          ctx.fillStyle = "#facc15";
+          ctx.fillRect(center.x - sw * 1.5, center.y - sh / 2, sw, sh);
+          ctx.fillRect(center.x + sw * 0.5, center.y - sh / 2, sw, sh);
+          continue;
+        }
 
         if (obstacle.role === "pillar") {
+          ctx.fillStyle = "#cbd5e1";
+          ctx.fill();
+          ctx.lineWidth = isSelected ? 3.5 * dpr : 1.8 * dpr;
+          ctx.strokeStyle = isSelected ? "#f59e0b" : "#475569";
+          ctx.stroke();
+
+          // Yellow-black hazard warning band on concrete pillar
           const center = worldToCanvas({ x: obstacle.x, y: obstacle.y }, view);
-          const hazardWidth = Math.min((obstacle.width * view.scale) / 3.2, 12);
-          const hazardHeight = (obstacle.height * view.scale) / 2.2;
-          ctx.fillStyle = "#1f2730";
-          ctx.fillRect(center.x - hazardWidth * 1.5, center.y + hazardHeight * 0.1, hazardWidth, hazardHeight);
-          ctx.fillStyle = "#f0bc2b";
-          ctx.fillRect(center.x - hazardWidth * 0.5, center.y + hazardHeight * 0.1, hazardWidth, hazardHeight);
-          ctx.fillStyle = "#1f2730";
-          ctx.fillRect(center.x + hazardWidth * 0.5, center.y + hazardHeight * 0.1, hazardWidth, hazardHeight);
-        } else if (obstacle.role === "wheel-stop") {
-          const center = worldToCanvas({ x: obstacle.x, y: obstacle.y }, view);
-          const stripeWidth = (obstacle.width * view.scale) / 4;
-          const stripeHeight = obstacle.height * view.scale;
-          ctx.fillStyle = "#f0bc2b";
-          ctx.fillRect(center.x - stripeWidth, center.y - stripeHeight / 2, stripeWidth, stripeHeight);
-          ctx.fillStyle = "#232a31";
-          ctx.fillRect(center.x, center.y - stripeHeight / 2, stripeWidth, stripeHeight);
+          const pw = obstacle.width * view.scale;
+          const ph = obstacle.height * view.scale;
+          const stripH = Math.max(4, ph * 0.26);
+          ctx.fillStyle = "#111827";
+          ctx.fillRect(center.x - pw / 2 + 2, center.y + ph / 2 - stripH - 2, pw - 4, stripH);
+          ctx.fillStyle = "#facc15";
+          ctx.fillRect(center.x - pw / 6, center.y + ph / 2 - stripH - 2, pw / 3, stripH);
+        } else if (obstacle.role === "curb") {
+          ctx.fillStyle = "#64748b";
+          ctx.fill();
+          ctx.lineWidth = isSelected ? 3 * dpr : 2 * dpr;
+          ctx.strokeStyle = isSelected ? "#f59e0b" : "#94a3b8";
+          ctx.stroke();
+        } else {
+          // Wall
+          ctx.fillStyle = "#475569";
+          ctx.fill();
+          ctx.lineWidth = isSelected ? 3 * dpr : 1.5 * dpr;
+          ctx.strokeStyle = isSelected ? "#f59e0b" : "#1e293b";
+          ctx.stroke();
         }
       } else {
         const center = worldToCanvas({ x: obstacle.x, y: obstacle.y }, view);
-        ctx.beginPath();
-        ctx.arc(center.x, center.y, obstacle.radius * view.scale, 0, Math.PI * 2);
-        ctx.fillStyle = "#475d6b";
-        ctx.fill();
-        ctx.lineWidth = isSelected ? 4 : 2;
-        ctx.strokeStyle = isSelected ? "#ff7a00" : "rgba(10, 18, 23, 0.25)";
-        ctx.stroke();
+        const rPx = obstacle.radius * view.scale;
+        if (obstacle.role === "cone") {
+          // High-visibility traffic cone
+          ctx.beginPath();
+          ctx.arc(center.x, center.y, rPx, 0, Math.PI * 2);
+          ctx.fillStyle = "#f97316";
+          ctx.fill();
+          ctx.lineWidth = isSelected ? 3 * dpr : 1.5 * dpr;
+          ctx.strokeStyle = isSelected ? "#fde047" : "#7c2d12";
+          ctx.stroke();
+
+          ctx.beginPath();
+          ctx.arc(center.x, center.y, rPx * 0.56, 0, Math.PI * 2);
+          ctx.strokeStyle = "#ffffff";
+          ctx.lineWidth = Math.max(2, rPx * 0.2);
+          ctx.stroke();
+        } else {
+          ctx.beginPath();
+          ctx.arc(center.x, center.y, rPx, 0, Math.PI * 2);
+          ctx.fillStyle = "#94a3b8";
+          ctx.fill();
+          ctx.lineWidth = isSelected ? 3.5 * dpr : 2 * dpr;
+          ctx.strokeStyle = isSelected ? "#f59e0b" : "#334155";
+          ctx.stroke();
+        }
       }
     }
 
-    const currentPolygon = carPolygon(spec, pose).map((point) => worldToCanvas(point, view));
-    drawPolygon(ctx, currentPolygon);
-    ctx.fillStyle = history.some((step) => step.collided) ? "rgba(200, 58, 46, 0.28)" : "rgba(34, 119, 82, 0.28)";
-    ctx.fill();
-    ctx.lineWidth = 3;
-    ctx.strokeStyle = history.some((step) => step.collided) ? "#c83a2e" : "#0a7251";
-    ctx.stroke();
-
-    const frontMarker = frontMarkerPoints(spec, pose).map((point) => worldToCanvas(point, view));
-    drawPolygon(ctx, frontMarker);
-    ctx.fillStyle = FRONT_MARKER_COLOR;
-    ctx.fill();
-
-    const rearMarker = rearMarkerPoints(spec, pose).map((point) => worldToCanvas(point, view));
-    drawPolygon(ctx, rearMarker);
-    ctx.fillStyle = REAR_MARKER_COLOR;
-    ctx.fill();
-
-    for (const wheel of wheelPolygons(spec, pose)) {
-      const polygon = wheel.polygon.map((point) => worldToCanvas(point, view));
-      drawPolygon(ctx, polygon);
-      ctx.fillStyle = wheel.kind === "front" ? FRONT_WHEEL_COLOR : WHEEL_COLOR;
-      ctx.fill();
-      ctx.lineWidth = 1.5;
-      ctx.strokeStyle = "rgba(255,255,255,0.55)";
-      ctx.stroke();
+    // 9. Virtual 360° radar arcs around vehicle
+    if (overlays.showRadar) {
+      drawRadarOverlay(ctx, spec, pose, radarReadings, view);
     }
 
-    const pillars = bodyPillarPoints(spec, pose);
-    for (const pillar of pillars) {
-      const point = worldToCanvas(pillar.point, view);
-      const pillarColor =
-        pillar.label === "A" ? A_PILLAR_COLOR : pillar.label === "B" ? B_PILLAR_COLOR : C_PILLAR_COLOR;
-      ctx.beginPath();
-      ctx.arc(point.x, point.y, 6, 0, Math.PI * 2);
-      ctx.fillStyle = pillarColor;
-      ctx.fill();
-      ctx.lineWidth = 2;
-      ctx.strokeStyle = "#7a5a00";
-      ctx.stroke();
+    // 10. Ego Vehicle
+    const isCurrentlyCollided = activeClearancePoints.some((c) => c.collided);
+    drawEgoVehicle(ctx, spec, pose, view, overlays, activeGear, isCurrentlyCollided, goalCompleted);
 
-      ctx.fillStyle = "#4b3900";
-      ctx.font = `${Math.max(11, Math.min(14, view.scale * 0.12))}px "Segoe UI", sans-serif`;
-      ctx.fillText(`${pillar.label}柱${pillar.side === "left" ? "左" : "右"}`, point.x + 8, point.y - 8);
-    }
-
-    const frontCenter = worldToCanvas(vehicleFrontCenter(spec, pose), view);
-    const axleCenter = worldToCanvas({ x: pose.x, y: pose.y }, view);
-    ctx.beginPath();
-    ctx.moveTo(axleCenter.x, axleCenter.y);
-    ctx.lineTo(frontCenter.x, frontCenter.y);
-    ctx.strokeStyle = "#12364f";
-    ctx.lineWidth = 2;
-    ctx.stroke();
-
-    const editablePose = pose;
-    const rotationAnchor = worldToCanvas(vehicleFrontCenter(spec, editablePose), view);
-    const rotationHandle = worldToCanvas(vehicleRotationHandlePoint(spec, editablePose), view);
+    // Rotation handle in front of ego car
+    const rotationAnchor = worldToCanvas(vehicleFrontCenter(spec, pose), view);
+    const rotationHandle = worldToCanvas(vehicleRotationHandlePoint(spec, pose), view);
     ctx.beginPath();
     ctx.moveTo(rotationAnchor.x, rotationAnchor.y);
     ctx.lineTo(rotationHandle.x, rotationHandle.y);
-    ctx.strokeStyle = "rgba(227, 90, 46, 0.88)";
-    ctx.lineWidth = 2;
-    ctx.setLineDash([6, 5]);
+    ctx.strokeStyle = "rgba(249, 115, 22, 0.85)";
+    ctx.lineWidth = 1.8 * dpr;
+    ctx.setLineDash([5 * dpr, 4 * dpr]);
     ctx.stroke();
     ctx.setLineDash([]);
     ctx.beginPath();
-    ctx.arc(rotationHandle.x, rotationHandle.y, 8, 0, Math.PI * 2);
-    ctx.fillStyle = "#fff4e8";
+    ctx.arc(rotationHandle.x, rotationHandle.y, 6.5 * dpr, 0, Math.PI * 2);
+    ctx.fillStyle = "#fff7ed";
     ctx.fill();
-    ctx.lineWidth = 3;
-    ctx.strokeStyle = "#e35a2e";
+    ctx.lineWidth = 2.4 * dpr;
+    ctx.strokeStyle = "#f97316";
     ctx.stroke();
-    ctx.beginPath();
-    ctx.arc(rotationHandle.x, rotationHandle.y, 3, 0, Math.PI * 2);
-    ctx.fillStyle = "#e35a2e";
-    ctx.fill();
 
-    for (const clearance of activeClearancePoints ?? []) {
-      if (!clearance.carPoint || !clearance.obstaclePoint) {
-        continue;
-      }
-      const a = worldToCanvas(clearance.carPoint, view);
-      const b = worldToCanvas(clearance.obstaclePoint, view);
-      ctx.beginPath();
-      ctx.moveTo(a.x, a.y);
-      ctx.lineTo(b.x, b.y);
-      ctx.strokeStyle = clearance.collided ? "#c83a2e" : "#e14b2f";
-      ctx.lineWidth = clearance.collided ? 3 : 2;
-      ctx.setLineDash([8, 6]);
-      ctx.stroke();
-      ctx.setLineDash([]);
-      for (const point of [a, b]) {
+    // 11. Nearest clearance dimension lines & numeric distance labels
+    if (overlays.showClearanceLines) {
+      for (const clearance of activeClearancePoints) {
+        if (!clearance.carPoint || !clearance.obstaclePoint || clearance.distance > 2.6) continue;
+        const a = worldToCanvas(clearance.carPoint, view);
+        const b = worldToCanvas(clearance.obstaclePoint, view);
+        const isDanger = clearance.collided || clearance.distance <= 0.25;
+        const isWarn = !isDanger && clearance.distance <= 0.55;
+        const color = isDanger ? "#ef4444" : isWarn ? "#f97316" : "#38bdf8";
+
         ctx.beginPath();
-        ctx.arc(point.x, point.y, 4.5, 0, Math.PI * 2);
-        ctx.fillStyle = clearance.collided ? "#c83a2e" : "#e14b2f";
-        ctx.fill();
+        ctx.moveTo(a.x, a.y);
+        ctx.lineTo(b.x, b.y);
+        ctx.strokeStyle = color;
+        ctx.lineWidth = (isDanger ? 2.6 : 1.8) * dpr;
+        ctx.setLineDash([6 * dpr, 4 * dpr]);
+        ctx.stroke();
+        ctx.setLineDash([]);
+
+        for (const pt of [a, b]) {
+          ctx.beginPath();
+          ctx.arc(pt.x, pt.y, 3.5 * dpr, 0, Math.PI * 2);
+          ctx.fillStyle = color;
+          ctx.fill();
+        }
+
+        const midX = (a.x + b.x) / 2;
+        const midY = (a.y + b.y) / 2;
+        drawPillLabel(
+          ctx,
+          clearance.collided ? "碰撞" : `${clearance.distance.toFixed(2)}m`,
+          midX,
+          midY - 10 * dpr,
+          isDanger ? "rgba(220, 38, 38, 0.92)" : isWarn ? "rgba(234, 88, 12, 0.9)" : "rgba(15, 23, 42, 0.85)",
+          "#ffffff",
+          10.5 * dpr,
+        );
       }
     }
 
     ctx.restore();
-  }, [activeClearancePoints, history, pose, scenario, selectedObstacleId, spec]);
+  }, [
+    activeClearancePoints,
+    activeGear,
+    camera,
+    goalCompleted,
+    history,
+    overlays,
+    pose,
+    predictiveArc,
+    radarReadings,
+    scenario,
+    selectedObstacleId,
+    spec,
+    viewportTick,
+  ]);
 
-  function updateObstaclePosition(id: string, worldPoint: Point, offsetX: number, offsetY: number): void {
-    const nextObstacles = scenario.obstacles.map((obstacle) => {
-      if (obstacle.id !== id) {
-        return obstacle;
-      }
-      return translateObstacle(obstacle, worldPoint.x - offsetX, worldPoint.y - offsetY);
-    });
-    onScenarioChange({ ...scenario, obstacles: nextObstacles });
-  }
-
-  function updateVehicleStart(worldPoint: Point, offsetX: number, offsetY: number): void {
-    onScenarioChange({
-      ...scenario,
-      vehicleStart: {
-        ...scenario.vehicleStart,
-        x: worldPoint.x - offsetX,
-        y: worldPoint.y - offsetY,
-      },
-    });
-  }
-
-  function updateVehicleStartHeading(nextHeading: number): void {
-    onScenarioChange({
-      ...scenario,
-      vehicleStart: {
-        ...scenario.vehicleStart,
-        heading: nextHeading,
-      },
-    });
-  }
-
-  function updateCurrentPose(worldPoint: Point, offsetX: number, offsetY: number): void {
-    onPoseChange({
-      ...pose,
-      x: worldPoint.x - offsetX,
-      y: worldPoint.y - offsetY,
-    });
-  }
-
-  function updateCurrentPoseHeading(nextHeading: number): void {
-    onPoseChange({
-      ...pose,
-      heading: nextHeading,
-    });
+  function handleWheel(event: React.WheelEvent<HTMLCanvasElement>): void {
+    event.preventDefault();
+    const factor = event.deltaY < 0 ? 1.12 : 0.89;
+    setCamera((prev) => ({
+      ...prev,
+      zoom: clamp(prev.zoom * factor, 0.55, 3.2),
+    }));
   }
 
   function handleMouseDown(event: React.MouseEvent<HTMLCanvasElement>): void {
     const canvas = canvasRef.current;
-    if (!canvas) {
+    if (!canvas) return;
+    event.preventDefault();
+
+    // Middle-click, right-click, or Shift+click pans camera
+    if (event.button === 1 || event.button === 2 || event.shiftKey) {
+      setDragState({
+        kind: "pan",
+        offsetX: 0,
+        offsetY: 0,
+        startClientX: event.clientX,
+        startClientY: event.clientY,
+        startPanX: camera.panX,
+        startPanY: camera.panY,
+      });
+      setCursorStyle("grabbing");
       return;
     }
-    event.preventDefault();
+
     const localPoint = eventPointToCanvas(event, canvas);
-    const view = transform ?? getTransform(canvas, scenario);
+    const view = getTransform(canvas, scenario, camera);
     const worldPoint = canvasToWorld(localPoint, view);
 
-    const editablePose = pose;
-    const rotationHandlePoint = vehicleRotationHandlePoint(spec, editablePose);
+    const rotationHandlePoint = vehicleRotationHandlePoint(spec, pose);
     if (distance(worldPoint, rotationHandlePoint) <= 0.55) {
       setDragState({
         kind: "vehicle-rotate",
-        poseTarget: "current",
         offsetX: 0,
         offsetY: 0,
-        headingOffset: normalizeAngle(
-          Math.atan2(worldPoint.y - editablePose.y, worldPoint.x - editablePose.x) - editablePose.heading,
-        ),
+        headingOffset: normalizeAngle(Math.atan2(worldPoint.y - pose.y, worldPoint.x - pose.x) - pose.heading),
       });
+      setCursorStyle("grabbing");
       onObstacleSelect(null);
       return;
     }
@@ -631,10 +1042,10 @@ export function SimulationCanvas({
     if (pointHitsVehicle(worldPoint, spec, pose)) {
       setDragState({
         kind: "vehicle-move",
-        poseTarget: "current",
         offsetX: worldPoint.x - pose.x,
         offsetY: worldPoint.y - pose.y,
       });
+      setCursorStyle("grabbing");
       onObstacleSelect(null);
       return;
     }
@@ -642,75 +1053,138 @@ export function SimulationCanvas({
     const pickedId = pickObstacle(worldPoint, scenario.obstacles);
     onObstacleSelect(pickedId);
     if (!pickedId) {
+      // Allow dragging empty background to pan smoothly
+      setDragState({
+        kind: "pan",
+        offsetX: 0,
+        offsetY: 0,
+        startClientX: event.clientX,
+        startClientY: event.clientY,
+        startPanX: camera.panX,
+        startPanY: camera.panY,
+      });
+      setCursorStyle("grabbing");
       return;
     }
     const obstacle = scenario.obstacles.find((item) => item.id === pickedId);
-    if (!obstacle) {
-      return;
-    }
+    if (!obstacle) return;
     setDragState({
       kind: "obstacle",
       targetId: obstacle.id,
       offsetX: worldPoint.x - obstacle.x,
       offsetY: worldPoint.y - obstacle.y,
     });
+    setCursorStyle("grabbing");
   }
 
   function handleMouseMove(event: React.MouseEvent<HTMLCanvasElement>): void {
-    if (!dragState) {
-      return;
-    }
     const canvas = canvasRef.current;
-    if (!canvas) {
-      return;
-    }
-    event.preventDefault();
-    const localPoint = eventPointToCanvas(event, canvas);
-    const view = transform ?? getTransform(canvas, scenario);
-    const worldPoint = canvasToWorld(localPoint, view);
-    if (dragState.kind === "obstacle" && dragState.targetId) {
-      updateObstaclePosition(dragState.targetId, worldPoint, dragState.offsetX, dragState.offsetY);
-      return;
-    }
-    if (dragState.kind === "vehicle-rotate") {
-      const basePose = dragState.poseTarget === "start" ? scenario.vehicleStart : pose;
-      const pointerAngle = Math.atan2(worldPoint.y - basePose.y, worldPoint.x - basePose.x);
-      const nextHeading = normalizeAngle(pointerAngle - (dragState.headingOffset ?? 0));
-      if (dragState.poseTarget === "start") {
-        updateVehicleStartHeading(nextHeading);
+    if (!canvas) return;
+
+    if (!dragState) {
+      const localPoint = eventPointToCanvas(event, canvas);
+      const view = getTransform(canvas, scenario, camera);
+      const worldPoint = canvasToWorld(localPoint, view);
+      if (
+        distance(worldPoint, vehicleRotationHandlePoint(spec, pose)) <= 0.55 ||
+        pointHitsVehicle(worldPoint, spec, pose) ||
+        pickObstacle(worldPoint, scenario.obstacles)
+      ) {
+        setCursorStyle("grab");
       } else {
-        updateCurrentPoseHeading(nextHeading);
+        setCursorStyle("default");
       }
       return;
     }
-    if (dragState.poseTarget === "start") {
-      updateVehicleStart(worldPoint, dragState.offsetX, dragState.offsetY);
+
+    event.preventDefault();
+    if (dragState.kind === "pan") {
+      const dpr = window.devicePixelRatio || 1;
+      const dx = (event.clientX - (dragState.startClientX ?? 0)) * dpr;
+      const dy = (event.clientY - (dragState.startClientY ?? 0)) * dpr;
+      setCamera((prev) => ({
+        ...prev,
+        panX: (dragState.startPanX ?? 0) + dx,
+        panY: (dragState.startPanY ?? 0) + dy,
+      }));
       return;
     }
-    updateCurrentPose(worldPoint, dragState.offsetX, dragState.offsetY);
+
+    const localPoint = eventPointToCanvas(event, canvas);
+    const view = getTransform(canvas, scenario, camera);
+    const worldPoint = canvasToWorld(localPoint, view);
+
+    if (dragState.kind === "obstacle" && dragState.targetId) {
+      const nextObstacles = scenario.obstacles.map((obstacle) =>
+        obstacle.id === dragState.targetId
+          ? translateObstacle(obstacle, worldPoint.x - dragState.offsetX, worldPoint.y - dragState.offsetY)
+          : obstacle,
+      );
+      onScenarioChange({ ...scenario, obstacles: nextObstacles });
+      return;
+    }
+
+    if (dragState.kind === "vehicle-rotate") {
+      const pointerAngle = Math.atan2(worldPoint.y - pose.y, worldPoint.x - pose.x);
+      const nextHeading = normalizeAngle(pointerAngle - (dragState.headingOffset ?? 0));
+      onPoseChange({ ...pose, heading: nextHeading });
+      return;
+    }
+
+    onPoseChange({
+      ...pose,
+      x: worldPoint.x - dragState.offsetX,
+      y: worldPoint.y - dragState.offsetY,
+    });
   }
 
   function handleMouseUp(): void {
     setDragState(null);
+    setCursorStyle("default");
   }
 
   return (
-    <div className="canvas-shell">
-      <div className="canvas-toolbar">
-        <span>画布坐标单位：米</span>
-        <span>当前模式：拖拽车辆与障碍物</span>
-        <span>橙红箭头是车头，蓝色短条是车尾</span>
-        <span>深蓝前轮会跟随方向角转动</span>
-        <span>彩色圆点标出车辆左右 A/B/C 柱</span>
-      </div>
+    <div className="canvas-viewport">
       <canvas
         ref={canvasRef}
         className="simulation-canvas"
+        style={{ cursor: cursorStyle }}
+        onWheel={handleWheel}
         onMouseDown={handleMouseDown}
         onMouseMove={handleMouseMove}
         onMouseUp={handleMouseUp}
         onMouseLeave={handleMouseUp}
+        onContextMenu={(e) => e.preventDefault()}
       />
+      <div className="canvas-zoom-controls">
+        <button
+          type="button"
+          className="zoom-btn"
+          title="放大视野"
+          onClick={() => setCamera((c) => ({ ...c, zoom: clamp(c.zoom * 1.18, 0.55, 3.2) }))}
+        >
+          +
+        </button>
+        <button
+          type="button"
+          className="zoom-btn zoom-label"
+          title="重置居中视野"
+          onClick={() => setCamera({ zoom: 1, panX: 0, panY: 0 })}
+        >
+          {Math.round(camera.zoom * 100)}%
+        </button>
+        <button
+          type="button"
+          className="zoom-btn"
+          title="缩小视野"
+          onClick={() => setCamera((c) => ({ ...c, zoom: clamp(c.zoom * 0.85, 0.55, 3.2) }))}
+        >
+          −
+        </button>
+      </div>
+      <div className="canvas-legend-chip">
+        <span>滚轮缩放 · 拖动空白平移 · 拖动车辆/橘点旋转 · 点选障碍物微调</span>
+      </div>
     </div>
   );
 }

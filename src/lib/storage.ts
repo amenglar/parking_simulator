@@ -1,9 +1,20 @@
 import { createScenario, getDefaultVehicleSpec } from "./scenarios";
-import type { PersistedState, ScenarioTemplateId, VehicleSpec } from "../types";
+import type { OverlayOptions, PersistedState, SavedScenarioSlot, ScenarioTemplateId, VehicleSpec } from "../types";
 
-const STORAGE_KEY = "parking-simulator-state-v1";
-const STORAGE_VERSION = 6;
-const POSE_EPSILON = 1e-6;
+const STORAGE_KEY = "parking-simulator-state-v2";
+const SLOTS_STORAGE_KEY = "parking-simulator-saved-slots-v2";
+export const STORAGE_VERSION = 8;
+
+export const defaultOverlayOptions: OverlayOptions = {
+  showPrediction: true,
+  showSweptEnvelope: true,
+  showRadar: true,
+  showClearanceLines: true,
+  showPillars: true,
+  showIcr: false,
+  showTargetGuide: true,
+  includeMirrors: false,
+};
 
 function coerceVehicleSpec(input: unknown): VehicleSpec {
   const fallback = getDefaultVehicleSpec();
@@ -18,15 +29,43 @@ function coerceVehicleSpec(input: unknown): VehicleSpec {
   };
 }
 
-function migratePersistedState(raw: unknown): PersistedState | null {
+function coerceOverlays(input: unknown): OverlayOptions {
+  if (!input || typeof input !== "object") {
+    return { ...defaultOverlayOptions };
+  }
+  return {
+    ...defaultOverlayOptions,
+    ...(input as Partial<OverlayOptions>),
+  };
+}
+
+function normalizeTemplateId(rawId?: string): ScenarioTemplateId {
+  if (rawId === "garage-bay") {
+    return "garage-reverse";
+  }
+  const validIds: ScenarioTemplateId[] = [
+    "garage-reverse",
+    "parallel-parking",
+    "angled-parking",
+    "narrow-turn-avoidance",
+    "slalom-avoidance",
+    "custom-sandbox",
+  ];
+  if (rawId && validIds.includes(rawId as ScenarioTemplateId)) {
+    return rawId as ScenarioTemplateId;
+  }
+  return "garage-reverse";
+}
+
+export function migratePersistedState(raw: unknown): PersistedState | null {
   if (!raw || typeof raw !== "object") {
     return null;
   }
 
   const parsed = raw as Partial<PersistedState> & {
-    scenario?: { templateId?: ScenarioTemplateId; layout?: PersistedState["scenario"]["layout"] };
+    scenario?: { templateId?: string; layout?: PersistedState["scenario"]["layout"] };
   };
-  const templateId = parsed.scenario?.templateId ?? "garage-bay";
+  const templateId = normalizeTemplateId(parsed.scenario?.templateId);
   const scenario = createScenario(templateId, parsed.scenario?.layout);
   const vehicleSpec = coerceVehicleSpec(parsed.vehicleSpec);
 
@@ -36,17 +75,9 @@ function migratePersistedState(raw: unknown): PersistedState | null {
     scenario,
     currentPose: scenario.vehicleStart,
     history: [],
+    driveMode: parsed.driveMode ?? "smooth",
+    overlays: coerceOverlays(parsed.overlays),
   };
-}
-
-function matchesScenarioGeometry(state: PersistedState): boolean {
-  const rebuilt = createScenario(state.scenario.templateId, state.scenario.layout);
-  return (
-    Math.abs(state.scenario.vehicleStart.x - rebuilt.vehicleStart.x) < POSE_EPSILON &&
-    Math.abs(state.scenario.vehicleStart.y - rebuilt.vehicleStart.y) < POSE_EPSILON &&
-    Math.abs(state.scenario.vehicleStart.heading - rebuilt.vehicleStart.heading) < POSE_EPSILON &&
-    state.scenario.name === rebuilt.name
-  );
 }
 
 export function loadPersistedState(): PersistedState | null {
@@ -56,11 +87,13 @@ export function loadPersistedState(): PersistedState | null {
       return null;
     }
     const parsed = JSON.parse(raw) as PersistedState;
-    if (parsed.version === STORAGE_VERSION) {
-      if (!matchesScenarioGeometry(parsed)) {
-        return migratePersistedState(parsed);
-      }
-      return parsed;
+    if (parsed.version === STORAGE_VERSION && parsed.scenario?.templateId && Array.isArray(parsed.scenario.obstacles)) {
+      return {
+        ...parsed,
+        vehicleSpec: coerceVehicleSpec(parsed.vehicleSpec),
+        overlays: coerceOverlays(parsed.overlays),
+        driveMode: parsed.driveMode ?? "smooth",
+      };
     }
     return migratePersistedState(parsed);
   } catch {
@@ -69,13 +102,17 @@ export function loadPersistedState(): PersistedState | null {
 }
 
 export function savePersistedState(state: PersistedState): void {
-  window.localStorage.setItem(
-    STORAGE_KEY,
-    JSON.stringify({
-      ...state,
-      version: STORAGE_VERSION,
-    }),
-  );
+  try {
+    window.localStorage.setItem(
+      STORAGE_KEY,
+      JSON.stringify({
+        ...state,
+        version: STORAGE_VERSION,
+      }),
+    );
+  } catch {
+    // Ignore storage quota errors gracefully
+  }
 }
 
 export function clearPersistedState(): void {
@@ -83,18 +120,53 @@ export function clearPersistedState(): void {
 }
 
 export function toExportPayload(state: PersistedState): string {
-  return JSON.stringify(state, null, 2);
+  return JSON.stringify(
+    {
+      ...state,
+      version: STORAGE_VERSION,
+    },
+    null,
+    2,
+  );
+}
+
+export function parseImportedJson(text: string): PersistedState {
+  const parsed = JSON.parse(text) as PersistedState;
+  if (parsed.version === STORAGE_VERSION && parsed.scenario?.obstacles) {
+    return {
+      ...parsed,
+      vehicleSpec: coerceVehicleSpec(parsed.vehicleSpec),
+      overlays: coerceOverlays(parsed.overlays),
+      driveMode: parsed.driveMode ?? "smooth",
+    };
+  }
+  const migrated = migratePersistedState(parsed);
+  if (!migrated) {
+    throw new Error("无法识别的 JSON 配置文件格式。");
+  }
+  return migrated;
 }
 
 export async function fromImportFile(file: File): Promise<PersistedState> {
   const text = await file.text();
-  const parsed = JSON.parse(text) as PersistedState;
-  if (parsed.version === STORAGE_VERSION) {
-    return parsed;
+  return parseImportedJson(text);
+}
+
+export function loadLocalSlots(): SavedScenarioSlot[] {
+  try {
+    const raw = window.localStorage.getItem(SLOTS_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw) as SavedScenarioSlot[];
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
   }
-  const migrated = migratePersistedState(parsed);
-  if (!migrated) {
-    throw new Error("不支持的配置版本。");
+}
+
+export function saveLocalSlots(slots: SavedScenarioSlot[]): void {
+  try {
+    window.localStorage.setItem(SLOTS_STORAGE_KEY, JSON.stringify(slots));
+  } catch {
+    // Ignore quota errors
   }
-  return migrated;
 }

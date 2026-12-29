@@ -3,6 +3,7 @@ import type {
   Obstacle,
   Point,
   RectObstacle,
+  TargetZone,
   VehiclePose,
   VehicleSpec,
 } from "../types";
@@ -26,6 +27,15 @@ export function rotatePoint(point: Point, angle: number, origin: Point = { x: 0,
     x: origin.x + dx * cos - dy * sin,
     y: origin.y + dx * sin + dy * cos,
   };
+}
+
+export function worldToLocal(point: Point, pose: Pick<VehiclePose, "x" | "y" | "heading">): Point {
+  return rotatePoint({ x: point.x - pose.x, y: point.y - pose.y }, -pose.heading);
+}
+
+export function localToWorld(point: Point, pose: Pick<VehiclePose, "x" | "y" | "heading">): Point {
+  const rotated = rotatePoint(point, pose.heading);
+  return { x: pose.x + rotated.x, y: pose.y + rotated.y };
 }
 
 export function clamp(value: number, min: number, max: number): number {
@@ -52,10 +62,23 @@ export function dot(a: Point, b: Point): number {
   return a.x * b.x + a.y * b.y;
 }
 
-export function carPolygon(spec: VehicleSpec, pose: VehiclePose): Point[] {
+export function effectiveVehicleWidth(spec: VehicleSpec, includeMirrors = false): number {
+  if (!includeMirrors) {
+    return spec.width;
+  }
+  return spec.width + (spec.mirrorExtension ?? 0.24);
+}
+
+/**
+ * Returns vehicle corners in world coordinates:
+ * [0] front-right (y = -halfWidth), [1] front-left (y = +halfWidth),
+ * [2] rear-left (y = +halfWidth),   [3] rear-right (y = -halfWidth)
+ * Note: In math coordinates (+X forward, +Y left), y > 0 is driver-left.
+ */
+export function carPolygon(spec: VehicleSpec, pose: VehiclePose, includeMirrors = false): Point[] {
   const front = spec.wheelbase + spec.frontOverhang;
   const rear = spec.rearOverhang;
-  const halfWidth = spec.width / 2;
+  const halfWidth = effectiveVehicleWidth(spec, includeMirrors) / 2;
   const localCorners: Point[] = [
     { x: front, y: -halfWidth },
     { x: front, y: halfWidth },
@@ -63,10 +86,67 @@ export function carPolygon(spec: VehicleSpec, pose: VehiclePose): Point[] {
     { x: -rear, y: -halfWidth },
   ];
 
-  return localCorners.map((corner) => {
-    const rotated = rotatePoint(corner, pose.heading);
-    return { x: pose.x + rotated.x, y: pose.y + rotated.y };
-  });
+  return localCorners.map((corner) => localToWorld(corner, pose));
+}
+
+export function vehicleCenter(spec: VehicleSpec, pose: VehiclePose): Point {
+  const centerX = (spec.wheelbase + spec.frontOverhang - spec.rearOverhang) / 2;
+  return localToWorld({ x: centerX, y: 0 }, pose);
+}
+
+export function turningMetrics(spec: VehicleSpec, steeringDeg = spec.maxSteeringDeg): {
+  rearAxleRadius: number;
+  outerFrontRadius: number;
+  innerRearRadius: number;
+  innerWheelDiff: number;
+} {
+  const steerRad = Math.abs(degToRad(steeringDeg));
+  if (steerRad < 1e-4) {
+    return {
+      rearAxleRadius: Number.POSITIVE_INFINITY,
+      outerFrontRadius: Number.POSITIVE_INFINITY,
+      innerRearRadius: Number.POSITIVE_INFINITY,
+      innerWheelDiff: 0,
+    };
+  }
+  const r = spec.wheelbase / Math.tan(steerRad);
+  const halfW = spec.width / 2;
+  const frontLen = spec.wheelbase + spec.frontOverhang;
+  const outerFrontRadius = Math.hypot(r + halfW, frontLen);
+  const innerRearRadius = Math.max(0, r - halfW);
+  const innerFrontWheelRadius = Math.hypot(Math.max(0, r - halfW), spec.wheelbase);
+  const innerWheelDiff = Math.max(0, innerFrontWheelRadius - innerRearRadius);
+  return {
+    rearAxleRadius: r,
+    outerFrontRadius,
+    innerRearRadius,
+    innerWheelDiff,
+  };
+}
+
+export function computeICR(spec: VehicleSpec, pose: VehiclePose): { icr: Point; radius: number } | null {
+  const tanDelta = Math.tan(degToRad(pose.steeringDeg));
+  if (Math.abs(tanDelta) < 1e-4) {
+    return null;
+  }
+  const radius = spec.wheelbase / tanDelta;
+  // Local ICR is at (0, radius) on rear-axle line
+  const icr = localToWorld({ x: 0, y: radius }, pose);
+  return { icr, radius };
+}
+
+export function targetZonePolygon(zone: TargetZone): Point[] {
+  const halfLen = zone.width / 2;
+  const halfWid = zone.height / 2;
+  const localCorners: Point[] = [
+    { x: halfLen, y: -halfWid },
+    { x: halfLen, y: halfWid },
+    { x: -halfLen, y: halfWid },
+    { x: -halfLen, y: -halfWid },
+  ];
+  return localCorners.map((corner) =>
+    localToWorld(corner, { x: zone.x, y: zone.y, heading: zone.heading }),
+  );
 }
 
 export function obstacleToPolygon(obstacle: RectObstacle): Point[] {
@@ -170,7 +250,27 @@ export function pointToSegmentDistance(point: Point, start: Point, end: Point): 
 
 export function polygonDistance(a: Point[], b: Point[]): { distance: number; aPoint: Point; bPoint: Point } {
   if (polygonsIntersect(a, b)) {
-    return { distance: 0, aPoint: a[0], bPoint: a[0] };
+    // Find approximate overlap point near the closest vertex to provide visual feedback
+    let bestOverlap = { distance: Number.POSITIVE_INFINITY, aPoint: a[0], bPoint: b[0] };
+    for (const p of a) {
+      if (pointInPolygon(p, b)) {
+        return { distance: 0, aPoint: p, bPoint: p };
+      }
+    }
+    for (const p of b) {
+      if (pointInPolygon(p, a)) {
+        return { distance: 0, aPoint: p, bPoint: p };
+      }
+    }
+    for (const point of a) {
+      for (let i = 0; i < b.length; i += 1) {
+        const res = pointToSegmentDistance(point, b[i], b[(i + 1) % b.length]);
+        if (res.distance < bestOverlap.distance) {
+          bestOverlap = { distance: res.distance, aPoint: point, bPoint: res.point };
+        }
+      }
+    }
+    return { distance: 0, aPoint: bestOverlap.aPoint, bPoint: bestOverlap.bPoint };
   }
 
   let best = {
@@ -289,6 +389,10 @@ export function normalizeAngle(angle: number): number {
     value -= Math.PI * 2;
   }
   return value;
+}
+
+export function shortestAngleDiff(a: number, b: number): number {
+  return Math.abs(normalizeAngle(a - b));
 }
 
 export function translateObstacle(obstacle: Obstacle, nextX: number, nextY: number): Obstacle {

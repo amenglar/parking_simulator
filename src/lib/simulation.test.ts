@@ -1,28 +1,73 @@
 import { describe, expect, test } from "vitest";
-import { createScenario, getDefaultVehicleSpec } from "./scenarios";
-import { carPolygon, distance } from "./geometry";
-import { advancePose, evaluatePose, simulateStep } from "./simulation";
+import { carPolygon, degToRad, distance, turningMetrics } from "./geometry";
+import { createScenario, getDefaultVehicleSpec, scenarioTemplates, vehiclePresets } from "./scenarios";
+import {
+  advancePose,
+  computePredictiveArc,
+  computeRadarSectors,
+  evaluateGoal,
+  evaluatePose,
+  simulateStep,
+  stepAckermann,
+} from "./simulation";
+import { migratePersistedState } from "./storage";
 
-describe("simulation core", () => {
-  test("car polygon matches configured dimensions", () => {
+describe("geometry and Ackermann kinematics", () => {
+  test("car polygon matches configured width and mirror extension", () => {
     const spec = getDefaultVehicleSpec();
-    const scenario = createScenario("garage-bay");
-    const polygon = carPolygon(spec, scenario.vehicleStart);
-    const width = distance(polygon[0], polygon[1]);
-    expect(width).toBeCloseTo(spec.width, 5);
+    const scenario = createScenario("garage-reverse");
+    const basePoly = carPolygon(spec, scenario.vehicleStart, false);
+    const mirrorPoly = carPolygon(spec, scenario.vehicleStart, true);
+
+    expect(distance(basePoly[0], basePoly[1])).toBeCloseTo(spec.width, 5);
+    expect(distance(mirrorPoly[0], mirrorPoly[1])).toBeCloseTo(spec.width + (spec.mirrorExtension ?? 0.24), 5);
+  });
+
+  test("exact Ackermann integration closes a full 360-degree turn", () => {
+    const spec = getDefaultVehicleSpec();
+    const steerDeg = 30;
+    const radius = spec.wheelbase / Math.tan(degToRad(steerDeg));
+    const circumference = 2 * Math.PI * radius;
+    const start = { x: 2.0, y: -1.5, heading: 0.4, steeringDeg: steerDeg };
+
+    const end = stepAckermann(start, spec, circumference);
+    expect(end.x).toBeCloseTo(start.x, 5);
+    expect(end.y).toBeCloseTo(start.y, 5);
+  });
+
+  test("longer wheelbase produces larger inner wheel difference", () => {
+    const micro = vehiclePresets.find((p) => p.id === "micro-ev")!.spec;
+    const mpv = vehiclePresets.find((p) => p.id === "mpv-long")!.spec;
+    const mMicro = turningMetrics(micro);
+    const mMpv = turningMetrics(mpv);
+
+    expect(mMpv.outerFrontRadius).toBeGreaterThan(mMicro.outerFrontRadius);
+    expect(mMpv.innerWheelDiff).toBeGreaterThan(mMicro.innerWheelDiff);
   });
 
   test("forward arc changes heading when steering is applied", () => {
     const spec = getDefaultVehicleSpec();
-    const scenario = createScenario("garage-bay");
+    const scenario = createScenario("garage-reverse");
     const pose = { ...scenario.vehicleStart, steeringDeg: 20 };
     const samples = advancePose(pose, spec, spec.stepDistance);
     expect(samples[samples.length - 1]?.heading).not.toBeCloseTo(pose.heading, 6);
   });
+});
+
+describe("scenarios and collision/radar/goal evaluation", () => {
+  test("all scenario templates start collision-free for default vehicle", () => {
+    const spec = getDefaultVehicleSpec();
+    for (const tpl of scenarioTemplates) {
+      const scenario = createScenario(tpl.id);
+      const clearance = evaluatePose(spec, scenario.vehicleStart, scenario.obstacles, true);
+      expect(clearance.collided, `template ${tpl.id} collided at start`).toBe(false);
+      expect(scenario.coachingTips.length).toBeGreaterThan(0);
+    }
+  });
 
   test("collision detection catches pillar contact", () => {
     const spec = getDefaultVehicleSpec();
-    const scenario = createScenario("garage-bay");
+    const scenario = createScenario("garage-reverse");
     const targetPillar = scenario.obstacles.find((obstacle) => obstacle.id === "target-left-pillar");
     expect(targetPillar).toBeTruthy();
     const collisionPose = {
@@ -35,10 +80,74 @@ describe("simulation core", () => {
     expect(clearance.collided).toBe(true);
   });
 
-  test("simulate step returns a populated history sample list", () => {
+  test("predictive arc warns before hitting obstacle ahead", () => {
     const spec = getDefaultVehicleSpec();
-    const scenario = createScenario("garage-bay");
+    const scenario = createScenario("narrow-turn-avoidance");
+    const straightIntoWallPose = {
+      x: 11.2,
+      y: 1.5,
+      heading: 0,
+      steeringDeg: 0,
+    };
+    const prediction = computePredictiveArc(straightIntoWallPose, spec, scenario.obstacles, "forward", 4.0);
+    expect(prediction.willCollide).toBe(true);
+    expect(prediction.collisionDistance).not.toBeNull();
+  });
+
+  test("360 radar detects nearby front obstacle in front sector", () => {
+    const spec = getDefaultVehicleSpec();
+    const pose = { x: 0, y: 0, heading: 0, steeringDeg: 0 };
+    const frontWall = [
+      {
+        id: "front-box",
+        name: "前方障碍",
+        kind: "rect" as const,
+        x: spec.wheelbase + spec.frontOverhang + 0.4,
+        y: 0,
+        width: 0.4,
+        height: 1.0,
+        rotation: 0,
+        role: "wall" as const,
+        collidable: true,
+      },
+    ];
+    const readings = computeRadarSectors(spec, pose, frontWall);
+    const front = readings.find((r) => r.id === "front");
+    expect(front).toBeTruthy();
+    expect(front!.distance).toBeCloseTo(0.2, 2);
+    expect(front!.level).toBe("danger");
+  });
+
+  test("goal evaluation scores perfect parking inside target zone", () => {
+    const spec = getDefaultVehicleSpec();
+    const scenario = createScenario("parallel-parking");
+    const tz = scenario.targetZone!;
+    // Center of car offset from rear axle is (wheelbase + frontOverhang - rearOverhang) / 2
+    const axleToCenter = (spec.wheelbase + spec.frontOverhang - spec.rearOverhang) / 2;
+    const perfectPose = {
+      x: tz.x - axleToCenter * Math.cos(tz.heading),
+      y: tz.y - axleToCenter * Math.sin(tz.heading),
+      heading: tz.heading,
+      steeringDeg: 0,
+    };
+    const evalResult = evaluateGoal(spec, perfectPose, scenario, []);
+    expect(evalResult.completed).toBe(true);
+    expect(evalResult.score).toBeGreaterThanOrEqual(90);
+  });
+
+  test("simulate step returns populated history sample list", () => {
+    const spec = getDefaultVehicleSpec();
+    const scenario = createScenario("garage-reverse");
     const step = simulateStep("forward", scenario.vehicleStart, spec, scenario);
     expect(step.samples.length).toBeGreaterThan(0);
+  });
+
+  test("legacy garage-bay state migrates cleanly to garage-reverse", () => {
+    const migrated = migratePersistedState({
+      version: 6,
+      scenario: { templateId: "garage-bay" },
+    });
+    expect(migrated).not.toBeNull();
+    expect(migrated!.scenario.templateId).toBe("garage-reverse");
   });
 });

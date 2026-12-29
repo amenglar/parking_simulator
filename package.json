@@ -1,13 +1,16 @@
 {
   "name": "parking-simulator",
   "private": true,
-  "version": "0.1.0",
+  "version": "0.2.0",
   "type": "module",
   "scripts": {
     "dev": "vite",
     "build": "tsc -b && vite build",
     "preview": "vite preview",
-    "test": "vitest run"
+    "test": "vitest run",
+    "tauri:dev": "tauri dev",
+    "tauri:build": "tauri build",
+    "rust:test-core": "rustc --test src-tauri/src/geometry.rs -o /tmp/rust_geo_test && /tmp/rust_geo_test && rustc --test src-tauri/src/storage.rs -o /tmp/rust_storage_test && /tmp/rust_storage_test"
   },
   "dependencies": {
     "react": "^18.3.1",

@@ -1,8 +1,17 @@
-export type ScenarioTemplateId = "garage-bay";
+export type ScenarioTemplateId =
+  | "garage-reverse"
+  | "parallel-parking"
+  | "angled-parking"
+  | "narrow-turn-avoidance"
+  | "slalom-avoidance"
+  | "custom-sandbox";
+
+export type DriveMode = "smooth" | "step";
 
 export interface VehicleSpec {
   id: string;
   name: string;
+  category?: string;
   length: number;
   width: number;
   wheelbase: number;
@@ -11,6 +20,7 @@ export interface VehicleSpec {
   maxSteeringDeg: number;
   stepDistance: number;
   steeringStepDeg: number;
+  mirrorExtension?: number;
 }
 
 export interface VehiclePose {
@@ -32,6 +42,14 @@ export interface Bounds {
   maxY: number;
 }
 
+export type ObstacleRole =
+  | "pillar"
+  | "wall"
+  | "wheel-stop"
+  | "parked-car"
+  | "curb"
+  | "cone";
+
 export interface RectObstacle {
   id: string;
   name: string;
@@ -41,8 +59,9 @@ export interface RectObstacle {
   width: number;
   height: number;
   rotation: number;
-  role: "pillar" | "wall" | "wheel-stop";
+  role: ObstacleRole;
   collidable: boolean;
+  color?: string;
 }
 
 export interface CircleObstacle {
@@ -52,8 +71,9 @@ export interface CircleObstacle {
   x: number;
   y: number;
   radius: number;
-  role: "pillar";
+  role: "pillar" | "cone";
   collidable: boolean;
+  color?: string;
 }
 
 export type Obstacle = RectObstacle | CircleObstacle;
@@ -65,7 +85,7 @@ export interface ParkingLine {
   y1: number;
   x2: number;
   y2: number;
-  style?: "slot" | "lane-edge" | "guide";
+  style?: "slot" | "lane-edge" | "guide" | "curb";
 }
 
 export interface GroundArrow {
@@ -77,6 +97,27 @@ export interface GroundArrow {
   width: number;
   rotation: number;
   color: string;
+}
+
+export interface TargetZone {
+  id: string;
+  label: string;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  heading: number;
+  allowReverseHeading?: boolean;
+  tolerancePos?: number;
+  toleranceDeg?: number;
+}
+
+export interface CoachingTip {
+  id: string;
+  stage: string;
+  title: string;
+  detail: string;
+  cue: string;
 }
 
 export interface ScenarioLayout {
@@ -91,6 +132,9 @@ export interface ScenarioLayout {
 export interface Scenario {
   id: string;
   name: string;
+  subtitle: string;
+  difficulty: "入门" | "进阶" | "挑战" | "自由";
+  category: "停车训练" | "避障训练" | "自由沙盒";
   templateId: ScenarioTemplateId;
   bounds: Bounds;
   layout: ScenarioLayout;
@@ -98,6 +142,8 @@ export interface Scenario {
   parkingLines: ParkingLine[];
   arrows: GroundArrow[];
   vehicleStart: VehiclePose;
+  targetZone?: TargetZone;
+  coachingTips: CoachingTip[];
 }
 
 export type ControlAction =
@@ -124,6 +170,69 @@ export interface SimulationStep {
   samples: VehiclePose[];
   collided: boolean;
   clearance: ClearanceResult;
+  distanceDelta?: number;
+}
+
+export type RadarSectorId =
+  | "front-left"
+  | "front"
+  | "front-right"
+  | "right"
+  | "rear-right"
+  | "rear"
+  | "rear-left"
+  | "left";
+
+export type RadarAlertLevel = "safe" | "caution" | "warning" | "danger";
+
+export interface RadarSectorReading {
+  id: RadarSectorId;
+  label: string;
+  distance: number;
+  level: RadarAlertLevel;
+  obstacleName: string | null;
+  carPoint?: Point;
+  obstaclePoint?: Point;
+}
+
+export interface PredictiveArcResult {
+  direction: "forward" | "reverse";
+  poses: VehiclePose[];
+  frontLeftPath: Point[];
+  frontRightPath: Point[];
+  rearLeftPath: Point[];
+  rearRightPath: Point[];
+  centerPath: Point[];
+  willCollide: boolean;
+  collisionDistance: number | null;
+  collisionPoint?: Point;
+  collisionObstacleName?: string | null;
+  icr: Point | null;
+  turningRadius: number | null;
+}
+
+export interface GoalEvaluation {
+  hasTarget: boolean;
+  completed: boolean;
+  score: number;
+  inBoxRatio: number;
+  centerOffset: number;
+  headingErrorDeg: number;
+  directionChanges: number;
+  minClearance: number;
+  collided: boolean;
+  feedback: string[];
+}
+
+export interface OverlayOptions {
+  showPrediction: boolean;
+  showSweptEnvelope: boolean;
+  showRadar: boolean;
+  showClearanceLines: boolean;
+  showPillars: boolean;
+  showIcr: boolean;
+  showTargetGuide: boolean;
+  includeMirrors: boolean;
 }
 
 export interface PersistedState {
@@ -132,10 +241,21 @@ export interface PersistedState {
   scenario: Scenario;
   currentPose: VehiclePose;
   history: SimulationStep[];
+  driveMode?: DriveMode;
+  overlays?: OverlayOptions;
+}
+
+export interface SavedScenarioSlot {
+  id: string;
+  name: string;
+  savedAt: string;
+  templateId: ScenarioTemplateId;
+  state: PersistedState;
 }
 
 export interface VehiclePreset {
   id: string;
   name: string;
+  tagline: string;
   spec: VehicleSpec;
 }
