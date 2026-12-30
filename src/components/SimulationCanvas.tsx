@@ -1,6 +1,8 @@
 import { useEffect, useRef, useState } from "react";
 import type {
+  CameraMode,
   ClearanceResult,
+  ControlScheme,
   GroundArrow,
   Obstacle,
   OverlayOptions,
@@ -24,6 +26,7 @@ import {
   rotatePoint,
   targetZonePolygon,
   translateObstacle,
+  vehicleCenter,
 } from "../lib/geometry";
 
 interface SimulationCanvasProps {
@@ -34,6 +37,10 @@ interface SimulationCanvasProps {
   selectedObstacleId: string | null;
   overlays: OverlayOptions;
   activeGear: "D" | "R";
+  cameraMode: CameraMode;
+  manualViewAngleDeg: number;
+  controlScheme: ControlScheme;
+  targetCommandAngle: number | null;
   activeClearancePoints: ClearanceResult[];
   predictiveArc: PredictiveArcResult | null;
   radarReadings: RadarSectorReading[];
@@ -41,18 +48,32 @@ interface SimulationCanvasProps {
   onObstacleSelect: (obstacleId: string | null) => void;
   onScenarioChange: (scenario: Scenario) => void;
   onPoseChange: (pose: VehiclePose) => void;
+  onRotateView: (deltaDeg: number) => void;
+  onSnapViewToVehicle: () => void;
+  onToggleCameraMode: () => void;
 }
 
 interface ViewTransform {
   scale: number;
-  offsetX: number;
-  offsetY: number;
+  anchorX: number;
+  anchorY: number;
+  centerX: number;
+  centerY: number;
+  rotation: number;
+  cos: number;
+  sin: number;
 }
 
 interface CameraState {
   zoom: number;
   panX: number;
   panY: number;
+}
+
+interface FrozenCameraAnchor {
+  anchorX: number;
+  anchorY: number;
+  rotation: number;
 }
 
 interface DragState {
@@ -65,6 +86,7 @@ interface DragState {
   startClientY?: number;
   startPanX?: number;
   startPanY?: number;
+  frozenCamera?: FrozenCameraAnchor;
 }
 
 const GRID_STEP = 1;
@@ -139,34 +161,83 @@ function drawPillLabel(
   ctx.restore();
 }
 
-function getTransform(canvas: HTMLCanvasElement, scenario: Scenario, camera: CameraState): ViewTransform {
+function getTransform(
+  canvas: HTMLCanvasElement,
+  scenario: Scenario,
+  spec: VehicleSpec,
+  pose: VehiclePose,
+  camera: CameraState,
+  cameraMode: CameraMode,
+  manualViewAngleDeg: number,
+  frozenCamera?: FrozenCameraAnchor,
+): ViewTransform {
   const padding = 44 * (window.devicePixelRatio || 1);
   const width = canvas.width;
   const height = canvas.height;
   const sceneWidth = Math.max(1, scenario.bounds.maxX - scenario.bounds.minX);
   const sceneHeight = Math.max(1, scenario.bounds.maxY - scenario.bounds.minY);
-  const baseScale = Math.min((width - padding * 2) / sceneWidth, (height - padding * 2) / sceneHeight);
+
+  let rotation: number;
+  let anchorX: number;
+  let anchorY: number;
+  let baseScale: number;
+
+  if (cameraMode === "head-up") {
+    rotation = frozenCamera ? frozenCamera.rotation : normalizeAngle(Math.PI / 2 - pose.heading);
+    if (frozenCamera) {
+      anchorX = frozenCamera.anchorX;
+      anchorY = frozenCamera.anchorY;
+    } else {
+      const center = vehicleCenter(spec, pose);
+      anchorX = center.x;
+      anchorY = center.y;
+    }
+    // Keep zoom constant while rotating in head-up mode so the scene never breathes
+    baseScale = Math.min((width - padding * 2) / sceneWidth, (height - padding * 2) / sceneHeight);
+  } else {
+    rotation = degToRad(manualViewAngleDeg);
+    anchorX = (scenario.bounds.minX + scenario.bounds.maxX) / 2;
+    anchorY = (scenario.bounds.minY + scenario.bounds.maxY) / 2;
+    const absCos = Math.abs(Math.cos(rotation));
+    const absSin = Math.abs(Math.sin(rotation));
+    const effWidth = Math.max(1, sceneWidth * absCos + sceneHeight * absSin);
+    const effHeight = Math.max(1, sceneWidth * absSin + sceneHeight * absCos);
+    baseScale = Math.min((width - padding * 2) / effWidth, (height - padding * 2) / effHeight);
+  }
+
   const scale = baseScale * camera.zoom;
+  const centerX = width / 2 + camera.panX;
+  const centerY = height / 2 + camera.panY;
 
-  const sceneCenterX = (scenario.bounds.minX + scenario.bounds.maxX) / 2;
-  const sceneCenterY = (scenario.bounds.minY + scenario.bounds.maxY) / 2;
-  const offsetX = width / 2 - sceneCenterX * scale + camera.panX;
-  const offsetY = height / 2 + sceneCenterY * scale + camera.panY;
-
-  return { scale, offsetX, offsetY };
+  return {
+    scale,
+    anchorX,
+    anchorY,
+    centerX,
+    centerY,
+    rotation,
+    cos: Math.cos(rotation),
+    sin: Math.sin(rotation),
+  };
 }
 
 function worldToCanvas(point: Point, transform: ViewTransform): Point {
+  const dx = point.x - transform.anchorX;
+  const dy = point.y - transform.anchorY;
+  const rx = dx * transform.cos - dy * transform.sin;
+  const ry = dx * transform.sin + dy * transform.cos;
   return {
-    x: point.x * transform.scale + transform.offsetX,
-    y: transform.offsetY - point.y * transform.scale,
+    x: transform.centerX + rx * transform.scale,
+    y: transform.centerY - ry * transform.scale,
   };
 }
 
 function canvasToWorld(point: Point, transform: ViewTransform): Point {
+  const rx = (point.x - transform.centerX) / transform.scale;
+  const ry = (transform.centerY - point.y) / transform.scale;
   return {
-    x: (point.x - transform.offsetX) / transform.scale,
-    y: (transform.offsetY - point.y) / transform.scale,
+    x: transform.anchorX + rx * transform.cos + ry * transform.sin,
+    y: transform.anchorY - rx * transform.sin + ry * transform.cos,
   };
 }
 
@@ -216,7 +287,7 @@ function drawParkedCar(
   const isHorizontal = obstacle.width >= obstacle.height;
   const lenPx = (isHorizontal ? obstacle.width : obstacle.height) * view.scale;
   const widPx = (isHorizontal ? obstacle.height : obstacle.width) * view.scale;
-  const rotRad = isHorizontal ? -obstacle.rotation : -(obstacle.rotation + Math.PI / 2);
+  const rotRad = (isHorizontal ? -obstacle.rotation : -(obstacle.rotation + Math.PI / 2)) - view.rotation;
 
   ctx.save();
   ctx.translate(center.x, center.y);
@@ -296,8 +367,8 @@ function drawEgoVehicle(
 
   ctx.save();
   ctx.translate(rearAxleCanvas.x, rearAxleCanvas.y);
-  // Canvas Y is inverted relative to math Y, so positive heading rotates by -pose.heading
-  ctx.rotate(-pose.heading);
+  // Canvas Y is inverted relative to math Y, so positive world angle rotates by -(heading + view.rotation)
+  ctx.rotate(-(pose.heading + view.rotation));
 
   const frontPx = (spec.wheelbase + spec.frontOverhang) * scale;
   const rearPx = spec.rearOverhang * scale;
@@ -466,7 +537,7 @@ function drawRadarOverlay(
 
   ctx.save();
   ctx.translate(centerCanvas.x, centerCanvas.y);
-  ctx.rotate(-pose.heading);
+  ctx.rotate(-(pose.heading + view.rotation));
 
   for (const reading of radarReadings) {
     if (!Number.isFinite(reading.distance) || reading.distance > 1.8) continue;
@@ -531,6 +602,10 @@ export function SimulationCanvas({
   selectedObstacleId,
   overlays,
   activeGear,
+  cameraMode,
+  manualViewAngleDeg,
+  controlScheme,
+  targetCommandAngle,
   activeClearancePoints,
   predictiveArc,
   radarReadings,
@@ -538,6 +613,9 @@ export function SimulationCanvas({
   onObstacleSelect,
   onScenarioChange,
   onPoseChange,
+  onRotateView,
+  onSnapViewToVehicle,
+  onToggleCameraMode,
 }: SimulationCanvasProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const [dragState, setDragState] = useState<DragState | null>(null);
@@ -545,10 +623,10 @@ export function SimulationCanvas({
   const [cursorStyle, setCursorStyle] = useState<string>("default");
   const [viewportTick, setViewportTick] = useState(0);
 
-  // Reset camera when switching scenario template
+  // Reset camera pan/zoom when switching scenario template or camera mode
   useEffect(() => {
     setCamera({ zoom: 1, panX: 0, panY: 0 });
-  }, [scenario.templateId]);
+  }, [scenario.templateId, cameraMode]);
 
   // Observe container resize so canvas stays sharp on window resize (especially Tauri desktop resize)
   useEffect(() => {
@@ -575,7 +653,16 @@ export function SimulationCanvas({
     const ctx = canvas.getContext("2d");
     if (!ctx) return;
 
-    const view = getTransform(canvas, scenario, camera);
+    const view = getTransform(
+      canvas,
+      scenario,
+      spec,
+      pose,
+      camera,
+      cameraMode,
+      manualViewAngleDeg,
+      dragState?.frozenCamera,
+    );
     ctx.save();
     ctx.clearRect(0, 0, canvas.width, canvas.height);
 
@@ -583,20 +670,30 @@ export function SimulationCanvas({
     ctx.fillStyle = "#262f3b";
     ctx.fillRect(0, 0, canvas.width, canvas.height);
 
-    // Draw subtle scenario ground plate
-    const bTopLeft = worldToCanvas({ x: scenario.bounds.minX, y: scenario.bounds.maxY }, view);
-    const bBotRight = worldToCanvas({ x: scenario.bounds.maxX, y: scenario.bounds.minY }, view);
+    // Draw subtle scenario ground plate (polygon so it rotates cleanly)
+    const groundPlate = [
+      worldToCanvas({ x: scenario.bounds.minX, y: scenario.bounds.maxY }, view),
+      worldToCanvas({ x: scenario.bounds.maxX, y: scenario.bounds.maxY }, view),
+      worldToCanvas({ x: scenario.bounds.maxX, y: scenario.bounds.minY }, view),
+      worldToCanvas({ x: scenario.bounds.minX, y: scenario.bounds.minY }, view),
+    ];
+    drawPolygon(ctx, groundPlate);
     ctx.fillStyle = "#303a47";
-    ctx.fillRect(bTopLeft.x, bTopLeft.y, bBotRight.x - bTopLeft.x, bBotRight.y - bTopLeft.y);
+    ctx.fill();
 
-    // Scenario-specific lane surface shading
+    // Scenario-specific lane surface shading (polygon so it rotates cleanly)
     if (scenario.templateId === "garage-reverse") {
       const laneTop = scenario.layout.laneWidth / 2;
       const laneBottom = -scenario.layout.laneWidth / 2;
-      const laneTL = worldToCanvas({ x: scenario.bounds.minX, y: laneTop }, view);
-      const laneBR = worldToCanvas({ x: scenario.bounds.maxX, y: laneBottom }, view);
+      const lanePoly = [
+        worldToCanvas({ x: scenario.bounds.minX, y: laneTop }, view),
+        worldToCanvas({ x: scenario.bounds.maxX, y: laneTop }, view),
+        worldToCanvas({ x: scenario.bounds.maxX, y: laneBottom }, view),
+        worldToCanvas({ x: scenario.bounds.minX, y: laneBottom }, view),
+      ];
+      drawPolygon(ctx, lanePoly);
       ctx.fillStyle = "#232b35";
-      ctx.fillRect(laneTL.x, laneTL.y, laneBR.x - laneTL.x, laneBR.y - laneTL.y);
+      ctx.fill();
     }
 
     // 2. Subtle 1m engineering grid
@@ -842,9 +939,13 @@ export function SimulationCanvas({
           const center = worldToCanvas({ x: obstacle.x, y: obstacle.y }, view);
           const sw = (obstacle.width * view.scale) / 5;
           const sh = obstacle.height * view.scale;
+          ctx.save();
+          ctx.translate(center.x, center.y);
+          ctx.rotate(-(obstacle.rotation + view.rotation));
           ctx.fillStyle = "#facc15";
-          ctx.fillRect(center.x - sw * 1.5, center.y - sh / 2, sw, sh);
-          ctx.fillRect(center.x + sw * 0.5, center.y - sh / 2, sw, sh);
+          ctx.fillRect(-sw * 1.5, -sh / 2, sw, sh);
+          ctx.fillRect(sw * 0.5, -sh / 2, sw, sh);
+          ctx.restore();
           continue;
         }
 
@@ -855,15 +956,19 @@ export function SimulationCanvas({
           ctx.strokeStyle = isSelected ? "#f59e0b" : "#475569";
           ctx.stroke();
 
-          // Yellow-black hazard warning band on concrete pillar
+          // Yellow-black hazard warning band on concrete pillar (rotates with obstacle & view)
           const center = worldToCanvas({ x: obstacle.x, y: obstacle.y }, view);
           const pw = obstacle.width * view.scale;
           const ph = obstacle.height * view.scale;
           const stripH = Math.max(4, ph * 0.26);
+          ctx.save();
+          ctx.translate(center.x, center.y);
+          ctx.rotate(-(obstacle.rotation + view.rotation));
           ctx.fillStyle = "#111827";
-          ctx.fillRect(center.x - pw / 2 + 2, center.y + ph / 2 - stripH - 2, pw - 4, stripH);
+          ctx.fillRect(-pw / 2 + 2, ph / 2 - stripH - 2, pw - 4, stripH);
           ctx.fillStyle = "#facc15";
-          ctx.fillRect(center.x - pw / 6, center.y + ph / 2 - stripH - 2, pw / 3, stripH);
+          ctx.fillRect(-pw / 6, ph / 2 - stripH - 2, pw / 3, stripH);
+          ctx.restore();
         } else if (obstacle.role === "curb") {
           ctx.fillStyle = "#64748b";
           ctx.fill();
@@ -916,6 +1021,45 @@ export function SimulationCanvas({
     // 10. Ego Vehicle
     const isCurrentlyCollided = activeClearancePoints.some((c) => c.collided);
     drawEgoVehicle(ctx, spec, pose, view, overlays, activeGear, isCurrentlyCollided, goalCompleted);
+
+    // 10b. Control-scheme visual cues around the vehicle
+    if (controlScheme === "screen-smart" && targetCommandAngle !== null) {
+      const centerWorld = vehicleCenter(spec, pose);
+      const startPt = worldToCanvas(centerWorld, view);
+      const arrowLen = Math.max(1.9, spec.length * 0.55);
+      const endWorld = {
+        x: centerWorld.x + Math.cos(targetCommandAngle) * arrowLen,
+        y: centerWorld.y + Math.sin(targetCommandAngle) * arrowLen,
+      };
+      const endPt = worldToCanvas(endWorld, view);
+      const screenAngle = Math.atan2(endPt.y - startPt.y, endPt.x - startPt.x);
+      const headSize = 10 * dpr;
+
+      ctx.save();
+      ctx.beginPath();
+      ctx.moveTo(startPt.x, startPt.y);
+      ctx.lineTo(endPt.x, endPt.y);
+      ctx.strokeStyle = activeGear === "R" ? "rgba(251, 146, 60, 0.92)" : "rgba(56, 189, 248, 0.92)";
+      ctx.lineWidth = 3 * dpr;
+      ctx.setLineDash([7 * dpr, 4 * dpr]);
+      ctx.stroke();
+      ctx.setLineDash([]);
+
+      ctx.beginPath();
+      ctx.moveTo(endPt.x, endPt.y);
+      ctx.lineTo(endPt.x - headSize * Math.cos(screenAngle - 0.5), endPt.y - headSize * Math.sin(screenAngle - 0.5));
+      ctx.lineTo(endPt.x - headSize * Math.cos(screenAngle + 0.5), endPt.y - headSize * Math.sin(screenAngle + 0.5));
+      ctx.closePath();
+      ctx.fillStyle = activeGear === "R" ? "#fb923c" : "#38bdf8";
+      ctx.fill();
+      ctx.restore();
+    } else if (controlScheme === "rotation-gear") {
+      // Subtle Q (CCW) / E (CW) steering rotation labels flanking the front wheels
+      const leftCue = worldToCanvas(localToWorld({ x: spec.wheelbase + 0.15, y: spec.width / 2 + 0.62 }, pose), view);
+      const rightCue = worldToCanvas(localToWorld({ x: spec.wheelbase + 0.15, y: -(spec.width / 2 + 0.62) }, pose), view);
+      drawPillLabel(ctx, "↺ Q", leftCue.x, leftCue.y, "rgba(15, 23, 42, 0.72)", "#7dd3fc", 9.5 * dpr);
+      drawPillLabel(ctx, "E ↻", rightCue.x, rightCue.y, "rgba(15, 23, 42, 0.72)", "#fdba74", 9.5 * dpr);
+    }
 
     // Rotation handle in front of ego car
     const rotationAnchor = worldToCanvas(vehicleFrontCenter(spec, pose), view);
@@ -981,8 +1125,12 @@ export function SimulationCanvas({
     activeClearancePoints,
     activeGear,
     camera,
+    cameraMode,
+    controlScheme,
+    dragState?.frozenCamera,
     goalCompleted,
     history,
+    manualViewAngleDeg,
     overlays,
     pose,
     predictiveArc,
@@ -990,6 +1138,7 @@ export function SimulationCanvas({
     scenario,
     selectedObstacleId,
     spec,
+    targetCommandAngle,
     viewportTick,
   ]);
 
@@ -1023,8 +1172,12 @@ export function SimulationCanvas({
     }
 
     const localPoint = eventPointToCanvas(event, canvas);
-    const view = getTransform(canvas, scenario, camera);
+    const view = getTransform(canvas, scenario, spec, pose, camera, cameraMode, manualViewAngleDeg);
     const worldPoint = canvasToWorld(localPoint, view);
+    const frozenCamera: FrozenCameraAnchor | undefined =
+      cameraMode === "head-up"
+        ? { anchorX: view.anchorX, anchorY: view.anchorY, rotation: view.rotation }
+        : undefined;
 
     const rotationHandlePoint = vehicleRotationHandlePoint(spec, pose);
     if (distance(worldPoint, rotationHandlePoint) <= 0.55) {
@@ -1033,6 +1186,7 @@ export function SimulationCanvas({
         offsetX: 0,
         offsetY: 0,
         headingOffset: normalizeAngle(Math.atan2(worldPoint.y - pose.y, worldPoint.x - pose.x) - pose.heading),
+        frozenCamera,
       });
       setCursorStyle("grabbing");
       onObstacleSelect(null);
@@ -1044,6 +1198,7 @@ export function SimulationCanvas({
         kind: "vehicle-move",
         offsetX: worldPoint.x - pose.x,
         offsetY: worldPoint.y - pose.y,
+        frozenCamera,
       });
       setCursorStyle("grabbing");
       onObstacleSelect(null);
@@ -1083,7 +1238,7 @@ export function SimulationCanvas({
 
     if (!dragState) {
       const localPoint = eventPointToCanvas(event, canvas);
-      const view = getTransform(canvas, scenario, camera);
+      const view = getTransform(canvas, scenario, spec, pose, camera, cameraMode, manualViewAngleDeg);
       const worldPoint = canvasToWorld(localPoint, view);
       if (
         distance(worldPoint, vehicleRotationHandlePoint(spec, pose)) <= 0.55 ||
@@ -1111,7 +1266,16 @@ export function SimulationCanvas({
     }
 
     const localPoint = eventPointToCanvas(event, canvas);
-    const view = getTransform(canvas, scenario, camera);
+    const view = getTransform(
+      canvas,
+      scenario,
+      spec,
+      pose,
+      camera,
+      cameraMode,
+      manualViewAngleDeg,
+      dragState.frozenCamera,
+    );
     const worldPoint = canvasToWorld(localPoint, view);
 
     if (dragState.kind === "obstacle" && dragState.targetId) {
@@ -1143,6 +1307,9 @@ export function SimulationCanvas({
     setCursorStyle("default");
   }
 
+  const activeCompassDeg =
+    cameraMode === "head-up" ? -Math.round(((Math.PI / 2 - pose.heading) * 180) / Math.PI) : -manualViewAngleDeg;
+
   return (
     <div className="canvas-viewport">
       <canvas
@@ -1156,34 +1323,81 @@ export function SimulationCanvas({
         onMouseLeave={handleMouseUp}
         onContextMenu={(e) => e.preventDefault()}
       />
-      <div className="canvas-zoom-controls">
+      {(cameraMode === "head-up" || manualViewAngleDeg !== 0) && (
         <button
           type="button"
-          className="zoom-btn"
-          title="放大视野"
-          onClick={() => setCamera((c) => ({ ...c, zoom: clamp(c.zoom * 1.18, 0.55, 3.2) }))}
+          className="canvas-compass-chip"
+          title={cameraMode === "head-up" ? "当前为车头朝上跟随视角，点击切换回固定俯视 (V)" : "点击恢复默认北向上视角"}
+          onClick={() => {
+            if (cameraMode === "head-up") {
+              onToggleCameraMode();
+            } else {
+              onRotateView(-manualViewAngleDeg);
+            }
+          }}
         >
-          +
+          <span className="compass-arrow" style={{ transform: `rotate(${activeCompassDeg}deg)` }}>
+            ▲
+          </span>
+          <span>{cameraMode === "head-up" ? "车头朝上" : `视角 ${manualViewAngleDeg}°`}</span>
         </button>
-        <button
-          type="button"
-          className="zoom-btn zoom-label"
-          title="重置居中视野"
-          onClick={() => setCamera({ zoom: 1, panX: 0, panY: 0 })}
-        >
-          {Math.round(camera.zoom * 100)}%
-        </button>
-        <button
-          type="button"
-          className="zoom-btn"
-          title="缩小视野"
-          onClick={() => setCamera((c) => ({ ...c, zoom: clamp(c.zoom * 0.85, 0.55, 3.2) }))}
-        >
-          −
-        </button>
+      )}
+      <div className="canvas-camera-bar">
+        <div className="canvas-rotate-controls">
+          <button
+            type="button"
+            className="zoom-btn"
+            title="画布逆时针旋转 90° ([)"
+            onClick={() => onRotateView(90)}
+          >
+            ↺ 90°
+          </button>
+          <button
+            type="button"
+            className="zoom-btn zoom-label"
+            title="一键旋转画布使车头大致朝上（静态不跟随）"
+            onClick={onSnapViewToVehicle}
+          >
+            对齐车头
+          </button>
+          <button
+            type="button"
+            className="zoom-btn"
+            title="画布顺时针旋转 90° (])"
+            onClick={() => onRotateView(-90)}
+          >
+            ↻ 90°
+          </button>
+        </div>
+        <div className="canvas-zoom-controls">
+          <button
+            type="button"
+            className="zoom-btn"
+            title="放大视野"
+            onClick={() => setCamera((c) => ({ ...c, zoom: clamp(c.zoom * 1.18, 0.55, 3.2) }))}
+          >
+            +
+          </button>
+          <button
+            type="button"
+            className="zoom-btn zoom-label"
+            title="重置居中视野"
+            onClick={() => setCamera({ zoom: 1, panX: 0, panY: 0 })}
+          >
+            {Math.round(camera.zoom * 100)}%
+          </button>
+          <button
+            type="button"
+            className="zoom-btn"
+            title="缩小视野"
+            onClick={() => setCamera((c) => ({ ...c, zoom: clamp(c.zoom * 0.85, 0.55, 3.2) }))}
+          >
+            −
+          </button>
+        </div>
       </div>
       <div className="canvas-legend-chip">
-        <span>滚轮缩放 · 拖动空白平移 · 拖动车辆/橘点旋转 · 点选障碍物微调</span>
+        <span>滚轮缩放 · 拖动空白平移 · 拖动车辆/橘点旋转 · [ / ] 旋转视角 · V 切换车头朝上</span>
       </div>
     </div>
   );

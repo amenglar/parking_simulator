@@ -1,5 +1,13 @@
 import { createScenario, getDefaultVehicleSpec } from "./scenarios";
-import type { OverlayOptions, PersistedState, SavedScenarioSlot, ScenarioTemplateId, VehicleSpec } from "../types";
+import type {
+  CameraMode,
+  ControlScheme,
+  OverlayOptions,
+  PersistedState,
+  SavedScenarioSlot,
+  ScenarioTemplateId,
+  VehicleSpec,
+} from "../types";
 
 const STORAGE_KEY = "parking-simulator-state-v2";
 const SLOTS_STORAGE_KEY = "parking-simulator-saved-slots-v2";
@@ -27,6 +35,20 @@ function coerceVehicleSpec(input: unknown): VehicleSpec {
     ...fallback,
     ...candidate,
   };
+}
+
+function coerceControlScheme(input: unknown): ControlScheme {
+  if (input === "vehicle" || input === "screen-smart" || input === "rotation-gear") {
+    return input;
+  }
+  return "vehicle";
+}
+
+function coerceCameraMode(input: unknown): CameraMode {
+  if (input === "fixed" || input === "head-up") {
+    return input;
+  }
+  return "fixed";
 }
 
 function coerceOverlays(input: unknown): OverlayOptions {
@@ -76,6 +98,8 @@ export function migratePersistedState(raw: unknown): PersistedState | null {
     currentPose: scenario.vehicleStart,
     history: [],
     driveMode: parsed.driveMode ?? "smooth",
+    controlScheme: coerceControlScheme(parsed.controlScheme),
+    cameraMode: coerceCameraMode(parsed.cameraMode),
     overlays: coerceOverlays(parsed.overlays),
   };
 }
@@ -93,6 +117,8 @@ export function loadPersistedState(): PersistedState | null {
         vehicleSpec: coerceVehicleSpec(parsed.vehicleSpec),
         overlays: coerceOverlays(parsed.overlays),
         driveMode: parsed.driveMode ?? "smooth",
+        controlScheme: coerceControlScheme(parsed.controlScheme),
+        cameraMode: coerceCameraMode(parsed.cameraMode),
       };
     }
     return migratePersistedState(parsed);
@@ -138,6 +164,8 @@ export function parseImportedJson(text: string): PersistedState {
       vehicleSpec: coerceVehicleSpec(parsed.vehicleSpec),
       overlays: coerceOverlays(parsed.overlays),
       driveMode: parsed.driveMode ?? "smooth",
+      controlScheme: coerceControlScheme(parsed.controlScheme),
+      cameraMode: coerceCameraMode(parsed.cameraMode),
     };
   }
   const migrated = migratePersistedState(parsed);

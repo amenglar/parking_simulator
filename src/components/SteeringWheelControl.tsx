@@ -1,12 +1,14 @@
 interface SteeringWheelControlProps {
   steeringDeg: number;
   maxSteeringDeg: number;
+  centerShortcutLabel?: string;
   onSteeringChange: (nextDeg: number) => void;
 }
 
 export function SteeringWheelControl({
   steeringDeg,
   maxSteeringDeg,
+  centerShortcutLabel = "Space",
   onSteeringChange,
 }: SteeringWheelControlProps) {
   // Real steering wheel ratio: full lock (~1.5 turns = 540 deg) maps to maxSteeringDeg
@@ -55,7 +57,7 @@ export function SteeringWheelControl({
             左半舵
           </button>
           <button type="button" className="center-btn" onClick={() => onSteeringChange(0)}>
-            回正 (Space)
+            回正 ({centerShortcutLabel})
           </button>
           <button type="button" onClick={() => onSteeringChange(-Math.round(maxSteeringDeg * 0.5))}>
             右半舵

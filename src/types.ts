@@ -8,6 +8,10 @@ export type ScenarioTemplateId =
 
 export type DriveMode = "smooth" | "step";
 
+export type ControlScheme = "vehicle" | "screen-smart" | "rotation-gear";
+
+export type CameraMode = "fixed" | "head-up";
+
 export interface VehicleSpec {
   id: string;
   name: string;
@@ -242,6 +246,8 @@ export interface PersistedState {
   currentPose: VehiclePose;
   history: SimulationStep[];
   driveMode?: DriveMode;
+  controlScheme?: ControlScheme;
+  cameraMode?: CameraMode;
   overlays?: OverlayOptions;
 }
 

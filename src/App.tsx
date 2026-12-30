@@ -11,7 +11,15 @@ import {
   listSavedScenarioSlots,
   saveScenarioSlot,
 } from "./lib/desktop";
-import { clamp, degToRad, radToDeg, turningMetrics } from "./lib/geometry";
+import {
+  CONTROL_SCHEMES,
+  computeScreenSmartControl,
+  computeSnapViewAngleDeg,
+  getControlHint,
+  getControlSchemeInfo,
+  slewSteering,
+} from "./lib/controls";
+import { clamp, degToRad, normalizeAngle, radToDeg, turningMetrics } from "./lib/geometry";
 import { createScenario, getDefaultVehicleSpec, scenarioTemplates, vehiclePresets } from "./lib/scenarios";
 import {
   computePredictiveArc,
@@ -33,7 +41,9 @@ import {
   toExportPayload,
 } from "./lib/storage";
 import type {
+  CameraMode,
   ControlAction,
+  ControlScheme,
   DriveMode,
   Obstacle,
   OverlayOptions,
@@ -59,6 +69,8 @@ function createDefaultState(): PersistedState {
     currentPose: scenario.vehicleStart,
     history: [],
     driveMode: "smooth",
+    controlScheme: "vehicle",
+    cameraMode: "fixed",
     overlays: { ...defaultOverlayOptions },
   };
 }
@@ -108,11 +120,17 @@ export default function App() {
   const [currentPose, setCurrentPose] = useState<VehiclePose>(persisted.currentPose);
   const [history, setHistory] = useState<SimulationStep[]>(persisted.history);
   const [driveMode, setDriveMode] = useState<DriveMode>(persisted.driveMode ?? "smooth");
+  const [controlScheme, setControlScheme] = useState<ControlScheme>(persisted.controlScheme ?? "vehicle");
+  const [cameraMode, setCameraMode] = useState<CameraMode>(persisted.cameraMode ?? "fixed");
+  const [manualViewAngleDeg, setManualViewAngleDeg] = useState<number>(0);
+  const [targetCommandAngle, setTargetCommandAngle] = useState<number | null>(null);
   const [overlays, setOverlays] = useState<OverlayOptions>(persisted.overlays ?? { ...defaultOverlayOptions });
   const [activeGear, setActiveGear] = useState<"D" | "R">("R");
   const [activeTab, setActiveTab] = useState<InspectorTab>("coach");
   const [selectedObstacleId, setSelectedObstacleId] = useState<string | null>(null);
-  const [statusMessage, setStatusMessage] = useState<string>("W/S 前进倒车 · A/D 打方向 · Space 回正 · Shift 慢速微调");
+  const [statusMessage, setStatusMessage] = useState<string>(() =>
+    getControlHint(persisted.controlScheme ?? "vehicle", persisted.driveMode ?? "smooth"),
+  );
   const [importError, setImportError] = useState<string>("");
   const [savedSlots, setSavedSlots] = useState<SavedScenarioSlot[]>([]);
   const [slotNameInput, setSlotNameInput] = useState<string>("");
@@ -134,6 +152,10 @@ export default function App() {
   const specRef = useRef(vehicleSpec);
   const overlaysRef = useRef(overlays);
   const driveModeRef = useRef(driveMode);
+  const controlSchemeRef = useRef(controlScheme);
+  const cameraModeRef = useRef(cameraMode);
+  const manualViewAngleRef = useRef(manualViewAngleDeg);
+  const activeGearRef = useRef(activeGear);
   const replayIndexRef = useRef(replayIndex);
 
   poseRef.current = currentPose;
@@ -141,6 +163,10 @@ export default function App() {
   specRef.current = vehicleSpec;
   overlaysRef.current = overlays;
   driveModeRef.current = driveMode;
+  controlSchemeRef.current = controlScheme;
+  cameraModeRef.current = cameraMode;
+  manualViewAngleRef.current = manualViewAngleDeg;
+  activeGearRef.current = activeGear;
   replayIndexRef.current = replayIndex;
 
   // Load desktop metadata & saved slots on mount
@@ -160,9 +186,11 @@ export default function App() {
       currentPose,
       history,
       driveMode,
+      controlScheme,
+      cameraMode,
       overlays,
     });
-  }, [currentPose, driveMode, history, overlays, scenario, vehicleSpec]);
+  }, [cameraMode, controlScheme, currentPose, driveMode, history, overlays, scenario, vehicleSpec]);
 
   // Display pose switches to replay pose when scrubbing history
   const displayPose = useMemo<VehiclePose>(() => {
@@ -252,12 +280,67 @@ export default function App() {
   const handleTemplateChange = useCallback(
     (templateId: ScenarioTemplateId) => {
       const next = createScenario(templateId);
-      setActiveGear(templateId === "garage-reverse" || templateId === "parallel-parking" ? "R" : "D");
+      const nextGear = templateId === "garage-reverse" || templateId === "parallel-parking" ? "R" : "D";
+      activeGearRef.current = nextGear;
+      setActiveGear(nextGear);
+      setManualViewAngleDeg(0);
       applyScenario(next);
       setStatusMessage(`已切换至「${next.name}」`);
     },
     [applyScenario],
   );
+
+  const handleToggleGear = useCallback(() => {
+    const nextGear: "D" | "R" = activeGearRef.current === "D" ? "R" : "D";
+    activeGearRef.current = nextGear;
+    setActiveGear(nextGear);
+    setStatusMessage(nextGear === "D" ? "已切至 D 前进挡" : "已切至 R 倒车挡");
+  }, []);
+
+  const handleControlSchemeChange = useCallback((nextScheme: ControlScheme) => {
+    heldKeysRef.current.clear();
+    setTargetCommandAngle(null);
+    controlSchemeRef.current = nextScheme;
+    setControlScheme(nextScheme);
+    const info = getControlSchemeInfo(nextScheme);
+    setStatusMessage(`已切换「${info.label}」：${info.shortDesc}`);
+  }, []);
+
+  const handleCameraModeChange = useCallback((nextMode: CameraMode) => {
+    cameraModeRef.current = nextMode;
+    setCameraMode(nextMode);
+    if (nextMode === "head-up") {
+      setStatusMessage("已切换「车头朝上」跟随视角：车头始终朝上，按 V 可切回固定俯视");
+    } else {
+      setStatusMessage("已切换「固定俯视」视角：可用 [ / ] 或画布右下角按 90° 旋转");
+    }
+  }, []);
+
+  const handleToggleCameraMode = useCallback(() => {
+    handleCameraModeChange(cameraModeRef.current === "head-up" ? "fixed" : "head-up");
+  }, [handleCameraModeChange]);
+
+  const handleRotateView = useCallback((deltaDeg: number) => {
+    if (cameraModeRef.current === "head-up") {
+      cameraModeRef.current = "fixed";
+      setCameraMode("fixed");
+    }
+    setManualViewAngleDeg((prev) => {
+      const next = (((prev + deltaDeg) % 360) + 360) % 360;
+      manualViewAngleRef.current = next;
+      setStatusMessage(next === 0 ? "画布已恢复默认北向上视角 (0°)" : `画布视角已旋转至 ${next}°`);
+      return next;
+    });
+  }, []);
+
+  const handleSnapViewToVehicle = useCallback(() => {
+    const snapped = computeSnapViewAngleDeg(poseRef.current.heading);
+    cameraModeRef.current = "fixed";
+    setCameraMode("fixed");
+    manualViewAngleRef.current = snapped;
+    setManualViewAngleDeg(snapped);
+    setStatusMessage(`已按当前车头朝向对齐画布视角（${snapped}°，静态不跟随）`);
+  }, []);
 
   const handleAction = useCallback(
     (action: ControlAction) => {
@@ -267,8 +350,14 @@ export default function App() {
         setStatusMessage("已重置车辆到起始位置");
         return;
       }
-      if (action === "forward") setActiveGear("D");
-      if (action === "reverse") setActiveGear("R");
+      if (action === "forward") {
+        activeGearRef.current = "D";
+        setActiveGear("D");
+      }
+      if (action === "reverse") {
+        activeGearRef.current = "R";
+        setActiveGear("R");
+      }
 
       const step = simulateStep(
         action,
@@ -317,6 +406,9 @@ export default function App() {
   );
 
   // Smooth RAF driving loop & unified keyboard handler (zero re-bind jank)
+  const targetCommandAngleRef = useRef<number | null>(null);
+  targetCommandAngleRef.current = targetCommandAngle;
+
   useEffect(() => {
     let rafId: number | null = null;
     let lastTimestamp = performance.now();
@@ -329,6 +421,35 @@ export default function App() {
         target.tagName === "SELECT" ||
         target.isContentEditable
       );
+    }
+
+    function setCommandAngleIfChanged(nextAngle: number | null): void {
+      const prev = targetCommandAngleRef.current;
+      if (prev === nextAngle) return;
+      if (prev !== null && nextAngle !== null && Math.abs(prev - nextAngle) < 1e-4) return;
+      targetCommandAngleRef.current = nextAngle;
+      setTargetCommandAngle(nextAngle);
+    }
+
+    function getActiveViewRotationRad(pose: VehiclePose): number {
+      return cameraModeRef.current === "head-up"
+        ? normalizeAngle(Math.PI / 2 - pose.heading)
+        : degToRad(manualViewAngleRef.current);
+    }
+
+    function readScreenDirectionInput(keys: Set<string>): { inputX: number; inputY: number } {
+      const inputX =
+        (keys.has("arrowright") || keys.has("d") ? 1 : 0) - (keys.has("arrowleft") || keys.has("a") ? 1 : 0);
+      const inputY =
+        (keys.has("arrowup") || keys.has("w") ? 1 : 0) - (keys.has("arrowdown") || keys.has("s") ? 1 : 0);
+      return { inputX, inputY };
+    }
+
+    function clearMotionKeys(keys: Set<string>): void {
+      for (const k of ["w", "a", "s", "d", "arrowup", "arrowdown", "arrowleft", "arrowright", " "]) {
+        keys.delete(k);
+      }
+      setCommandAngleIfChanged(null);
     }
 
     function commitSmoothSegment(finalPose: VehiclePose, collided: boolean): void {
@@ -362,41 +483,130 @@ export default function App() {
       if (driveModeRef.current === "smooth" && keys.size > 0 && replayIndexRef.current === null) {
         const creep = keys.has("shift");
         const steerRate = creep ? 28 : 56; // deg/sec
+        const smartSteerRate = creep ? 95 : 185; // deg/sec
         const fwdSpeed = creep ? 0.95 : 2.25; // m/sec
         const revSpeed = creep ? 0.8 : 1.75; // m/sec
 
         let pose = poseRef.current;
         let poseChanged = false;
+        let driveDir: "forward" | "reverse" | null = null;
+        const scheme = controlSchemeRef.current;
 
-        const leftHeld = keys.has("a") || keys.has("arrowleft");
-        const rightHeld = keys.has("d") || keys.has("arrowright");
-        if (leftHeld && !rightHeld) {
-          pose = {
-            ...pose,
-            steeringDeg: clamp(pose.steeringDeg + steerRate * dt, -specRef.current.maxSteeringDeg, specRef.current.maxSteeringDeg),
-          };
-          poseChanged = true;
-        } else if (rightHeld && !leftHeld) {
-          pose = {
-            ...pose,
-            steeringDeg: clamp(pose.steeringDeg - steerRate * dt, -specRef.current.maxSteeringDeg, specRef.current.maxSteeringDeg),
-          };
-          poseChanged = true;
+        if (scheme === "screen-smart") {
+          const { inputX, inputY } = readScreenDirectionInput(keys);
+          if (inputX !== 0 || inputY !== 0) {
+            const cmd = computeScreenSmartControl(
+              inputX,
+              inputY,
+              pose,
+              getActiveViewRotationRad(pose),
+              activeGearRef.current,
+              specRef.current.maxSteeringDeg,
+            );
+            if (cmd) {
+              setCommandAngleIfChanged(cmd.targetWorldAngle);
+              const nextSteer = slewSteering(pose.steeringDeg, cmd.targetSteeringDeg, smartSteerRate, dt);
+              if (Math.abs(nextSteer - pose.steeringDeg) > 1e-4) {
+                pose = { ...pose, steeringDeg: nextSteer };
+                poseChanged = true;
+              }
+              driveDir = cmd.direction;
+            }
+          } else {
+            setCommandAngleIfChanged(null);
+            // Allow manual Q/E steering fine-tuning when no direction key is held
+            const leftHeld = keys.has("q");
+            const rightHeld = keys.has("e");
+            if (leftHeld !== rightHeld) {
+              const delta = (leftHeld ? 1 : -1) * steerRate * dt;
+              pose = {
+                ...pose,
+                steeringDeg: clamp(
+                  pose.steeringDeg + delta,
+                  -specRef.current.maxSteeringDeg,
+                  specRef.current.maxSteeringDeg,
+                ),
+              };
+              poseChanged = true;
+            }
+          }
+        } else if (scheme === "rotation-gear") {
+          setCommandAngleIfChanged(null);
+          const leftHeld = keys.has("q") || keys.has("a") || keys.has("arrowleft");
+          const rightHeld = keys.has("e") || keys.has("d") || keys.has("arrowright");
+          if (leftHeld !== rightHeld) {
+            const delta = (leftHeld ? 1 : -1) * steerRate * dt;
+            pose = {
+              ...pose,
+              steeringDeg: clamp(
+                pose.steeringDeg + delta,
+                -specRef.current.maxSteeringDeg,
+                specRef.current.maxSteeringDeg,
+              ),
+            };
+            poseChanged = true;
+          }
+
+          const throttleHeld = keys.has(" ") || keys.has("w") || keys.has("arrowup");
+          const counterThrottleHeld = keys.has("s") || keys.has("arrowdown");
+          if (throttleHeld !== counterThrottleHeld) {
+            const gearForward = activeGearRef.current === "D";
+            if (throttleHeld) {
+              driveDir = gearForward ? "forward" : "reverse";
+            } else {
+              driveDir = gearForward ? "reverse" : "forward";
+            }
+          }
+        } else {
+          // Classic vehicle-local scheme
+          setCommandAngleIfChanged(null);
+          const leftHeld = keys.has("a") || keys.has("arrowleft") || keys.has("q");
+          const rightHeld = keys.has("d") || keys.has("arrowright") || keys.has("e");
+          if (leftHeld && !rightHeld) {
+            pose = {
+              ...pose,
+              steeringDeg: clamp(
+                pose.steeringDeg + steerRate * dt,
+                -specRef.current.maxSteeringDeg,
+                specRef.current.maxSteeringDeg,
+              ),
+            };
+            poseChanged = true;
+          } else if (rightHeld && !leftHeld) {
+            pose = {
+              ...pose,
+              steeringDeg: clamp(
+                pose.steeringDeg - steerRate * dt,
+                -specRef.current.maxSteeringDeg,
+                specRef.current.maxSteeringDeg,
+              ),
+            };
+            poseChanged = true;
+          }
+
+          const fwdHeld = keys.has("w") || keys.has("arrowup");
+          const revHeld = keys.has("s") || keys.has("arrowdown");
+          if (fwdHeld !== revHeld) {
+            driveDir = fwdHeld ? "forward" : "reverse";
+          }
         }
 
-        const fwdHeld = keys.has("w") || keys.has("arrowup");
-        const revHeld = keys.has("s") || keys.has("arrowdown");
-        if (fwdHeld !== revHeld) {
-          const dir: "forward" | "reverse" = fwdHeld ? "forward" : "reverse";
-          if (smoothDirRef.current && smoothDirRef.current !== dir) {
+        if (driveDir) {
+          if (smoothDirRef.current && smoothDirRef.current !== driveDir) {
             commitSmoothSegment(pose, false);
           }
-          smoothDirRef.current = dir;
-          setActiveGear(dir === "forward" ? "D" : "R");
+          smoothDirRef.current = driveDir;
+          if (scheme !== "rotation-gear") {
+            const nextGear: "D" | "R" = driveDir === "forward" ? "D" : "R";
+            if (activeGearRef.current !== nextGear) {
+              activeGearRef.current = nextGear;
+              setActiveGear(nextGear);
+            }
+          }
 
-          const moveDist = (dir === "forward" ? fwdSpeed : revSpeed) * dt;
+          const moveDist = (driveDir === "forward" ? fwdSpeed : revSpeed) * dt;
           const stepRes = simulateStep(
-            dir,
+            driveDir,
             pose,
             specRef.current,
             scenarioRef.current,
@@ -411,11 +621,7 @@ export default function App() {
           if (stepRes.collided) {
             commitSmoothSegment(pose, true);
             setStatusMessage(`已触发碰撞停止：${stepRes.clearance.obstacleName ?? "障碍物"}（Backspace 可撤销）`);
-            // Stop driving further into the obstacle
-            keys.delete("w");
-            keys.delete("arrowup");
-            keys.delete("s");
-            keys.delete("arrowdown");
+            clearMotionKeys(keys);
           } else if (smoothAccumDistRef.current >= 0.34) {
             commitSmoothSegment(pose, false);
           }
@@ -433,6 +639,7 @@ export default function App() {
       if (keys.size > 0 && driveModeRef.current === "smooth") {
         rafId = window.requestAnimationFrame(tick);
       } else {
+        setCommandAngleIfChanged(null);
         if (smoothSamplesRef.current.length > 0) {
           commitSmoothSegment(poseRef.current, false);
           smoothDirRef.current = null;
@@ -449,30 +656,24 @@ export default function App() {
 
     function handleKeyDown(event: KeyboardEvent): void {
       if (shouldIgnoreKeyboard(event.target)) return;
-      const key = event.key.toLowerCase();
+      const rawKey = event.key.toLowerCase();
+      const key = rawKey === "spacebar" ? " " : rawKey;
+      const scheme = controlSchemeRef.current;
 
-      if (["arrowup", "arrowdown", "arrowleft", "arrowright", "w", "a", "s", "d", "shift"].includes(key)) {
-        if (key !== "shift") event.preventDefault();
-        if (driveModeRef.current === "smooth") {
-          heldKeysRef.current.add(key);
-          ensureSmoothLoop();
-        } else if (key !== "shift") {
-          if (key === "arrowup" || key === "w") handleAction("forward");
-          else if (key === "arrowdown" || key === "s") handleAction("reverse");
-          else if (key === "arrowleft" || key === "a") handleAction("steer-left");
-          else if (key === "arrowright" || key === "d") handleAction("steer-right");
-        }
+      // Global camera & utility hotkeys
+      if (key === "v") {
+        event.preventDefault();
+        handleToggleCameraMode();
         return;
       }
-
-      if (key === " " || key === "spacebar") {
+      if (key === "[") {
         event.preventDefault();
-        if (driveModeRef.current === "smooth") {
-          handleDirectSteering(0);
-          setStatusMessage("方向已快速回正");
-        } else {
-          handleAction("steer-center");
-        }
+        handleRotateView(90);
+        return;
+      }
+      if (key === "]") {
+        event.preventDefault();
+        handleRotateView(-90);
         return;
       }
       if (key === "backspace") {
@@ -483,16 +684,101 @@ export default function App() {
       if (key === "r") {
         event.preventDefault();
         handleAction("reset");
+        return;
+      }
+
+      // Gear shift hotkey (rotation-gear uses F/Tab; screen-smart also allows F)
+      if ((scheme === "rotation-gear" && (key === "f" || key === "tab")) || (scheme === "screen-smart" && key === "f")) {
+        event.preventDefault();
+        handleToggleGear();
+        return;
+      }
+
+      // Center steering hotkey (C in rotation-gear, Space in vehicle / screen-smart)
+      if ((scheme === "rotation-gear" && key === "c") || (scheme !== "rotation-gear" && key === " ")) {
+        event.preventDefault();
+        if (driveModeRef.current === "smooth") {
+          handleDirectSteering(0);
+          setStatusMessage("方向已快速回正");
+        } else {
+          handleAction("steer-center");
+        }
+        return;
+      }
+
+      // Driving keys per scheme
+      const isArrowOrWasd = ["arrowup", "arrowdown", "arrowleft", "arrowright", "w", "a", "s", "d"].includes(key);
+      const isSteerQE = key === "q" || key === "e";
+      const isRotationThrottle = scheme === "rotation-gear" && key === " ";
+
+      if (isArrowOrWasd || isSteerQE || isRotationThrottle || key === "shift") {
+        if (key !== "shift") event.preventDefault();
+
+        if (driveModeRef.current === "smooth") {
+          heldKeysRef.current.add(key);
+          ensureSmoothLoop();
+          return;
+        }
+
+        // Step mode dispatch
+        if (key === "shift") return;
+
+        if (scheme === "screen-smart") {
+          if (isArrowOrWasd) {
+            heldKeysRef.current.add(key);
+            const { inputX, inputY } = readScreenDirectionInput(heldKeysRef.current);
+            const cmd = computeScreenSmartControl(
+              inputX,
+              inputY,
+              poseRef.current,
+              getActiveViewRotationRad(poseRef.current),
+              activeGearRef.current,
+              specRef.current.maxSteeringDeg,
+            );
+            if (cmd) {
+              setCommandAngleIfChanged(cmd.targetWorldAngle);
+              poseRef.current = { ...poseRef.current, steeringDeg: cmd.targetSteeringDeg };
+              handleAction(cmd.direction);
+            }
+          } else if (key === "q") {
+            handleAction("steer-left");
+          } else if (key === "e") {
+            handleAction("steer-right");
+          }
+        } else if (scheme === "rotation-gear") {
+          if (key === "q" || key === "a" || key === "arrowleft") {
+            handleAction("steer-left");
+          } else if (key === "e" || key === "d" || key === "arrowright") {
+            handleAction("steer-right");
+          } else if (key === " " || key === "w" || key === "arrowup") {
+            handleAction(activeGearRef.current === "D" ? "forward" : "reverse");
+          } else if (key === "s" || key === "arrowdown") {
+            handleAction(activeGearRef.current === "D" ? "reverse" : "forward");
+          }
+        } else {
+          if (key === "arrowup" || key === "w") handleAction("forward");
+          else if (key === "arrowdown" || key === "s") handleAction("reverse");
+          else if (key === "arrowleft" || key === "a" || key === "q") handleAction("steer-left");
+          else if (key === "arrowright" || key === "d" || key === "e") handleAction("steer-right");
+        }
       }
     }
 
     function handleKeyUp(event: KeyboardEvent): void {
-      const key = event.key.toLowerCase();
+      const rawKey = event.key.toLowerCase();
+      const key = rawKey === "spacebar" ? " " : rawKey;
       heldKeysRef.current.delete(key);
+      if (controlSchemeRef.current === "screen-smart") {
+        const { inputX, inputY } = readScreenDirectionInput(heldKeysRef.current);
+        if (inputX === 0 && inputY === 0) {
+          setCommandAngleIfChanged(null);
+        }
+      }
     }
 
     function handleBlur(): void {
       heldKeysRef.current.clear();
+      setCommandAngleIfChanged(null);
     }
 
     window.addEventListener("keydown", handleKeyDown);
@@ -504,7 +790,7 @@ export default function App() {
       window.removeEventListener("blur", handleBlur);
       if (rafId !== null) window.cancelAnimationFrame(rafId);
     };
-  }, [handleAction, handleDirectSteering, handleUndo]);
+  }, [handleAction, handleDirectSteering, handleRotateView, handleToggleCameraMode, handleToggleGear, handleUndo]);
 
   // Replay timer
   useEffect(() => {
@@ -631,6 +917,8 @@ export default function App() {
       currentPose,
       history,
       driveMode,
+      controlScheme,
+      cameraMode,
       overlays,
     });
     const res = await exportScenarioJson(`${scenario.templateId}-scenario.json`, payload);
@@ -692,6 +980,8 @@ export default function App() {
         currentPose,
         history,
         driveMode,
+        controlScheme,
+        cameraMode,
         overlays,
       },
     };
@@ -727,6 +1017,10 @@ export default function App() {
     setCurrentPose(def.currentPose);
     setHistory([]);
     setDriveMode("smooth");
+    setControlScheme("vehicle");
+    setCameraMode("fixed");
+    setManualViewAngleDeg(0);
+    setTargetCommandAngle(null);
     setOverlays({ ...defaultOverlayOptions });
     setSelectedObstacleId(null);
     setImportError("");
@@ -775,8 +1069,9 @@ export default function App() {
               type="button"
               className={driveMode === "smooth" ? "active" : ""}
               onClick={() => {
+                heldKeysRef.current.clear();
                 setDriveMode("smooth");
-                setStatusMessage("已切换为平滑驾驶模式（长按 WASD 连续操控，Shift 慢速蠕行）");
+                setStatusMessage(`已切换平滑驾驶：${getControlHint(controlScheme, "smooth")}`);
               }}
             >
               平滑驾驶
@@ -785,8 +1080,10 @@ export default function App() {
               type="button"
               className={driveMode === "step" ? "active" : ""}
               onClick={() => {
+                heldKeysRef.current.clear();
+                setTargetCommandAngle(null);
                 setDriveMode("step");
-                setStatusMessage("已切换为步进推演模式（单步精确前进/倒车）");
+                setStatusMessage(`已切换步进推演：${getControlHint(controlScheme, "step")}`);
               }}
             >
               步进推演
@@ -811,7 +1108,14 @@ export default function App() {
           {/* Top HUD bar */}
           <div className="stage-hud-top">
             <div className="hud-telemetry">
-              <span className={`gear-badge gear-${activeGear}`}>{activeGear === "D" ? "D 前进挡" : "R 倒车挡"}</span>
+              <button
+                type="button"
+                className={`gear-badge gear-${activeGear}`}
+                title="点击切换 D 前进挡 / R 倒车挡（旋转+挡位模式可按 F 或 Tab 切挡）"
+                onClick={handleToggleGear}
+              >
+                {activeGear === "D" ? "D 前进挡" : "R 倒车挡"}
+              </button>
               <span className={`clearance-pill ${clearanceBadgeClass}`}>
                 {currentClearance.collided
                   ? `碰撞: ${currentClearance.obstacleName ?? "障碍"}`
@@ -875,6 +1179,56 @@ export default function App() {
             </div>
           </div>
 
+          {/* Control scheme & camera mode switcher strip */}
+          <div className="stage-control-strip">
+            <div className="control-group">
+              <span className="control-group-label">操控方式</span>
+              <div className="segmented-pills" role="radiogroup" aria-label="键盘操控方式">
+                {CONTROL_SCHEMES.map((item) => (
+                  <button
+                    key={item.id}
+                    type="button"
+                    role="radio"
+                    aria-checked={controlScheme === item.id}
+                    className={controlScheme === item.id ? "active" : ""}
+                    title={item.shortDesc}
+                    onClick={() => handleControlSchemeChange(item.id)}
+                  >
+                    {item.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="control-group">
+              <span className="control-group-label">画布视角</span>
+              <div className="segmented-pills" role="radiogroup" aria-label="画布视角模式">
+                <button
+                  type="button"
+                  role="radio"
+                  aria-checked={cameraMode === "fixed"}
+                  className={cameraMode === "fixed" ? "active" : ""}
+                  title="固定全局俯视图，可用 [ / ] 或右下角按钮按 90° 手动旋转"
+                  onClick={() => handleCameraModeChange("fixed")}
+                >
+                  固定俯视
+                </button>
+                <button
+                  type="button"
+                  role="radio"
+                  aria-checked={cameraMode === "head-up"}
+                  className={cameraMode === "head-up" ? "active" : ""}
+                  title="车头始终朝向屏幕正上方，键盘上下左右与视线完全一致 (快捷键 V)"
+                  onClick={() => handleCameraModeChange("head-up")}
+                >
+                  车头朝上 (V)
+                </button>
+              </div>
+            </div>
+
+            <span className="control-scheme-tip">{getControlSchemeInfo(controlScheme).shortDesc}</span>
+          </div>
+
           {/* Interactive Canvas */}
           <SimulationCanvas
             scenario={scenario}
@@ -884,6 +1238,10 @@ export default function App() {
             selectedObstacleId={selectedObstacleId}
             overlays={overlays}
             activeGear={activeGear}
+            cameraMode={cameraMode}
+            manualViewAngleDeg={manualViewAngleDeg}
+            controlScheme={controlScheme}
+            targetCommandAngle={targetCommandAngle}
             activeClearancePoints={highlightedClearances}
             predictiveArc={predictiveArc}
             radarReadings={radarReadings}
@@ -899,6 +1257,9 @@ export default function App() {
               setHistory([]);
               setStatusMessage("已手动摆放车辆位置（可继续驾驶验证）");
             }}
+            onRotateView={handleRotateView}
+            onSnapViewToVehicle={handleSnapViewToVehicle}
+            onToggleCameraMode={handleToggleCameraMode}
           />
 
           {/* Compact Cockpit Control Deck */}
@@ -906,6 +1267,7 @@ export default function App() {
             <SteeringWheelControl
               steeringDeg={displayPose.steeringDeg}
               maxSteeringDeg={vehicleSpec.maxSteeringDeg}
+              centerShortcutLabel={controlScheme === "rotation-gear" ? "C" : "Space"}
               onSteeringChange={handleDirectSteering}
             />
 
@@ -916,7 +1278,15 @@ export default function App() {
                 onClick={() => handleAction("forward")}
               >
                 <strong>前进一步</strong>
-                <small>W / ↑</small>
+                <small>
+                  {controlScheme === "rotation-gear"
+                    ? activeGear === "D"
+                      ? "Space / W"
+                      : "S / F切D挡"
+                    : controlScheme === "screen-smart"
+                      ? "方向键前进"
+                      : "W / ↑"}
+                </small>
               </button>
               <button
                 type="button"
@@ -924,7 +1294,15 @@ export default function App() {
                 onClick={() => handleAction("reverse")}
               >
                 <strong>倒车一步</strong>
-                <small>S / ↓</small>
+                <small>
+                  {controlScheme === "rotation-gear"
+                    ? activeGear === "R"
+                      ? "Space / W"
+                      : "S / F切R挡"
+                    : controlScheme === "screen-smart"
+                      ? "方向键倒车"
+                      : "S / ↓"}
+                </small>
               </button>
             </div>
 
@@ -958,9 +1336,7 @@ export default function App() {
                 {predictiveArc.collisionObstacleName ?? "障碍物"}」
               </strong>
             ) : (
-              <span className="footer-hint">
-                {driveMode === "smooth" ? "长按 WASD 平滑驾驶 · 按住 Shift 低速微调" : "步进模式：每次按键精确移动一步"}
-              </span>
+              <span className="footer-hint">{getControlHint(controlScheme, driveMode)}</span>
             )}
           </div>
         </section>
